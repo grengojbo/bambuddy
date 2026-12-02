@@ -268,6 +268,7 @@ class TestIdlePollSetupCheck:
         nfc = MagicMock()
         nfc.needs_reset_before_poll = False
         nfc.ensure_configured.return_value = True
+        nfc.last_setup_readout = "TModeReg=0x00 TxControlReg=0x80 VersionReg=0x92"
         nfc.activate_type_a.return_value = None
 
         with caplog.at_level("WARNING"):
@@ -276,6 +277,7 @@ class TestIdlePollSetupCheck:
         nfc.ensure_configured.assert_called_once()
         nfc.reset.assert_not_called()
         assert "lost its setup" in caplog.text
+        assert "TModeReg=0x00 TxControlReg=0x80 VersionReg=0x92" in caplog.text
 
     def test_the_check_runs_before_the_tag_is_looked_for(self):
         nfc = MagicMock()

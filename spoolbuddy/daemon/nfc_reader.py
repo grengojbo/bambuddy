@@ -251,7 +251,10 @@ class NFCReader:
                 # with its antenna off forever and never sees a tag again.
                 try:
                     if self._nfc.ensure_configured():
-                        logger.warning("NFC reader had lost its setup (reset or brownout?), re-applied it")
+                        logger.warning(
+                            "NFC reader had lost its setup (reset or brownout?), re-applied it [%s]",
+                            getattr(self._nfc, "last_setup_readout", None),
+                        )
                 except Exception as e:
                     logger.warning("NFC setup check failed: %s", e)
         else:

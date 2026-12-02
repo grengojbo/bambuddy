@@ -104,6 +104,7 @@ class MFRC522:
     needs_reset_before_poll = False
 
     def __init__(self):
+        self.last_setup_readout: str | None = None
         # Last 4 UID bytes of the selected card — what MIFARE authentication uses
         self._auth_uid = b""
         self._spi = spidev.SpiDev()
@@ -218,9 +219,19 @@ class MFRC522:
         loses its setup (TModeReg 0x00). Every poll then gets no answer and
         looks like an empty reader, so no tag is ever seen again until the
         daemon restarts. Returns True when the setup had to be re-applied.
+
+        What was read is kept in `last_setup_readout`, so the warning can tell
+        a real reset (TModeReg 0x00, TxControlReg 0x80, VersionReg intact)
+        from a garbled SPI read (0x00 or 0xFF across the board).
         """
-        lost = self.read_reg(TModeReg) != TMODE_CONFIGURED or (self.read_reg(TxControlReg) & 0x03) != 0x03
+        tmode = self.read_reg(TModeReg)
+        txcontrol = self.read_reg(TxControlReg)
+        lost = tmode != TMODE_CONFIGURED or (txcontrol & 0x03) != 0x03
         if lost:
+            version = self.read_reg(VersionReg)
+            self.last_setup_readout = (
+                f"TModeReg=0x{tmode:02X} TxControlReg=0x{txcontrol:02X} VersionReg=0x{version:02X}"
+            )
             self._init_chip()
         return lost
 

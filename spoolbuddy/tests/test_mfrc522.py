@@ -6,7 +6,7 @@ Basic spool and an NTAG215, both read over SPI by this driver.
 
 import pytest
 from daemon.bambu_keys import TRAY_UUID_BLOCK
-from daemon.mfrc522 import MFRC522, NTAG_ACK, TModeReg, TxControlReg
+from daemon.mfrc522 import MFRC522, NTAG_ACK, TModeReg, TxControlReg, VersionReg
 from daemon.nfc_reader import _extract_tray_uuid
 
 # Captured from a real Bambu Lab PLA Basic spool (white, 1 kg, 1.75 mm)
@@ -125,6 +125,25 @@ class TestEnsureConfigured:
 
         assert reader.ensure_configured() is True
         assert regs[TxControlReg] & 0x03 == 0x03
+
+    def test_what_was_read_is_kept_for_a_real_reset(self, monkeypatch):
+        monkeypatch.setattr("daemon.mfrc522.time.sleep", lambda s: None)
+        regs = dict(RESET_DEFAULTS)
+        regs[VersionReg] = 0x92
+        reader = register_reader(regs)
+
+        reader.ensure_configured()
+
+        assert reader.last_setup_readout == "TModeReg=0x00 TxControlReg=0x80 VersionReg=0x92"
+
+    def test_what_was_read_is_kept_for_a_garbled_read(self, monkeypatch):
+        monkeypatch.setattr("daemon.mfrc522.time.sleep", lambda s: None)
+        regs = {TModeReg: 0xFF, TxControlReg: 0xFF, VersionReg: 0xFF}
+        reader = register_reader(regs)
+
+        # 0xFF has the antenna bits set but TModeReg is wrong, so it still counts
+        assert reader.ensure_configured() is True
+        assert reader.last_setup_readout == "TModeReg=0xFF TxControlReg=0xFF VersionReg=0xFF"
 
 
 class TestActivateTypeA:
