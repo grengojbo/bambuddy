@@ -257,7 +257,7 @@ describe('AmsBackupModal', () => {
       onClose: vi.fn(),
     };
 
-    it('is hidden until the printer has reported all three flags', () => {
+    it('is hidden until the printer has reported both RFID-read flags', () => {
       render(
         <AmsBackupModal
           {...base}
@@ -267,6 +267,26 @@ describe('AmsBackupModal', () => {
         />,
       );
       expect(screen.queryByTestId('ams-user-settings')).toBeNull();
+    });
+
+    it('works without the remaining-filament flag, which P1S and A1 mini never report', () => {
+      const onChange = vi.fn();
+      render(
+        <AmsBackupModal
+          {...base}
+          canToggle
+          userSettings={{ insertionRead: true, startupRead: false, remainCapacity: null }}
+          onUserSettingsChange={onChange}
+        />,
+      );
+      const section = screen.getByTestId('ams-user-settings');
+      const switches = within(section).getAllByRole('switch');
+      expect(switches).toHaveLength(2);
+      expect(within(section).queryByText('Estimate remaining filament')).toBeNull();
+
+      fireEvent.click(switches[1]);
+
+      expect(onChange).toHaveBeenCalledWith({ insertionRead: true, startupRead: true, remainCapacity: false });
     });
 
     it('sends all three flags with the toggled one changed', () => {
