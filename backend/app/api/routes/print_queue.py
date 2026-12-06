@@ -518,6 +518,7 @@ def _enrich_response(item: PrintQueueItem) -> PrintQueueItemResponse:
         "manual_start": item.manual_start,
         "filament_short": bool(item.filament_short),
         "skip_filament_check": bool(item.skip_filament_check),
+        "selected_macro_ids": json.loads(item.selected_macro_ids) if item.selected_macro_ids else None,
         "ams_mapping": ams_mapping_parsed,
         "plate_id": item.plate_id,
         "bed_levelling": item.bed_levelling,
@@ -1526,6 +1527,7 @@ async def add_to_queue(
             # start it, whatever the request asked for (#1620)
             manual_start=data.manual_start or review_required,
             skip_filament_check=data.skip_filament_check,
+            selected_macro_ids=json.dumps(data.selected_macro_ids) if data.selected_macro_ids else None,
             ams_mapping=ams_mapping_json,
             nozzle_rack_choice=nozzle_rack_choice_json,
             plate_id=plate_id,

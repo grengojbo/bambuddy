@@ -58,6 +58,7 @@ from backend.app.api.routes import (
     local_backup,
     local_presets,
     location_ha_sensors,
+    macros,
     maintenance,
     makerworld,
     manyfold,
@@ -107,7 +108,7 @@ from backend.app.core.database import async_session, engine, init_db
 from backend.app.core.static_assets import AssetStaticFiles
 from backend.app.core.tasks import spawn_background_task
 from backend.app.core.websocket import ws_manager
-from backend.app.services import kprofile_drift, pause_eta, print_dispatch_context, slot_unlink_grace
+from backend.app.services import kprofile_drift, macro_trigger, pause_eta, print_dispatch_context, slot_unlink_grace
 from backend.app.services.ams_assignment_lock import get_ams_assignment_lock
 from backend.app.services.archive import ArchiveService, peek_plate_index_in_3mf, swap_plate_suffix
 from backend.app.services.archive_cost_estimate import (
@@ -1473,6 +1474,7 @@ async def forget_printer(printer_id: int) -> None:
     printer_manager.forget_printer(printer_id)
     printer_file_cache.forget_printer(printer_id)
     print_dispatch_context.clear(printer_id)
+    macro_trigger.forget_printer(printer_id)
     kprofile_drift.forget_printer(printer_id, deleted=True)
     layer_timelapse.cancel_session(printer_id)
     usage_tracker.forget_printer(printer_id)
@@ -5360,6 +5362,10 @@ async def on_print_start(printer_id: int, data: dict):
     # Unconditional, so a print Bambuddy didn't dispatch drops the previous
     # print's flag instead of inheriting it.
     print_dispatch_context.adopt(printer_id)
+    # Event macros the dispatched job opted into: bind them and fire "print_started".
+    spawn_background_task(
+        macro_trigger.print_started(printer_id, async_session, printer_manager), name=f"macro-start-{printer_id}"
+    )
 
     # Cancel any active bed cooldown waiter for this printer
     if _bed_cool_waiters.pop(printer_id, None):
@@ -12410,6 +12416,9 @@ async def lifespan(app: FastAPI):
 
         await tl_layer_change(printer_id, layer_num)
 
+        # Event macros the running print opted into for this layer.
+        await macro_trigger.layer_changed(printer_id, layer_num, async_session, printer_manager)
+
         # #1867: bank a recent in-print frame so the finish-photo path has a
         # pre-End-G-code image to use instead of a live grab of a swapped plate.
         # #2547 added `on_print_progress` as a second driver — this one alone
@@ -13436,6 +13445,7 @@ app.include_router(spoolman_inventory.router, prefix=app_settings.api_prefix)
 app.include_router(updates.router, prefix=app_settings.api_prefix)
 app.include_router(sponsor_prompt.router, prefix=app_settings.api_prefix)
 app.include_router(announcements.router, prefix=app_settings.api_prefix)
+app.include_router(macros.router, prefix=app_settings.api_prefix)
 app.include_router(maintenance.router, prefix=app_settings.api_prefix)
 app.include_router(camera.router, prefix=app_settings.api_prefix)
 app.include_router(camwall.router, prefix=app_settings.api_prefix)
