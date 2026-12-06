@@ -33,7 +33,7 @@ from backend.app.models.settings import Settings
 from backend.app.models.smart_plug import SmartPlug
 from backend.app.models.spool_assignment import SpoolAssignment
 from backend.app.models.spoolman_slot_assignment import SpoolmanSlotAssignment
-from backend.app.services import drying_preflight, kprofile_drift, print_dispatch_context, stock_forecast
+from backend.app.services import drying_preflight, kprofile_drift, macro_trigger, print_dispatch_context, stock_forecast
 from backend.app.services.bambu_ftp import (
     FtpFailureKind,
     FtpFailureReport,
@@ -9472,6 +9472,8 @@ class PrintScheduler:
         # the print once the printer confirms it running.
         if end_gcode_injected:
             print_dispatch_context.mark_pending(printer.id)
+        # The event macros this job opted into, bound on print start the same way.
+        macro_trigger.mark_pending(printer.id, json.loads(item.selected_macro_ids) if item.selected_macro_ids else None)
 
         # Upload to root directory (not /cache/) - the start_print command references
         # files by name only (ftp://{filename}), so they must be in the root

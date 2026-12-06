@@ -173,6 +173,8 @@ class PrintQueueItem(Base):
     # the dispatch no longer bounces between "user said anyway" and
     # "scheduler re-flagged" (#1698-followup).
     skip_filament_check: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # JSON array of macros.id the print dialog ticked for this job (event macros).
+    selected_macro_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Tracking
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

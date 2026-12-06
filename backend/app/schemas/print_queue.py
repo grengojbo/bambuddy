@@ -101,6 +101,8 @@ class PrintQueueItemCreate(BaseModel):
     # PrintModal already showed the deficit warning and the user confirmed,
     # so the scheduler does not re-flag this item on the next tick.
     skip_filament_check: bool = False
+    # Event macros (macros.id) the print dialog ticked for this job.
+    selected_macro_ids: list[int] | None = None
     # AMS mapping: list of global tray IDs for each filament slot
     # Format: [5, -1, 2, -1] where position = slot_id-1, value = global tray ID (-1 = unused)
     ams_mapping: list[int] | None = None
@@ -237,6 +239,7 @@ class PrintQueueItemResponse(BaseModel):
     # User has acknowledged "Print Anyway" — scheduler skips the deficit check
     # for this item (#1698-followup).
     skip_filament_check: bool = False
+    selected_macro_ids: list[int] | None = None
     ams_mapping: list[int] | None = None
     plate_id: int | None = None  # Plate ID for multi-plate 3MF files
     # Print options

@@ -2452,6 +2452,9 @@ class BambuMQTTClient:
         if "system" in payload:
             system_data = payload["system"]
             logger.debug("[%s] Received system data: %s", self.serial_number, system_data)
+            # System commands (ledctrl, ...) answer here rather than under print.
+            if isinstance(system_data, dict) and "result" in system_data:
+                self._acks.resolve(str(system_data.get("sequence_id", "")), system_data.get("command"), system_data)
             self._handle_system_response(system_data)
 
         # Handle info responses (firmware version info from get_version command)
@@ -7842,7 +7845,11 @@ class BambuMQTTClient:
             logger.warning("[%s] Invalid speed mode: %s", self.serial_number, mode)
             return False
 
-        command = {"print": {"command": "print_speed", "param": str(mode), "sequence_id": "0"}}
+        # A real sequence_id, not "0", so the printer's answer can be matched
+        # to this command (call_with_ack).
+        self._sequence_id += 1
+        command = {"print": {"command": "print_speed", "param": str(mode), "sequence_id": str(self._sequence_id)}}
+        self._acks.note_publish(command["print"]["sequence_id"], "print_speed")
         self._client.publish(self.topic_publish, json.dumps(command), qos=1)
         logger.info("[%s] Set print speed mode to %s", self.serial_number, mode)
         return True
@@ -7925,6 +7932,11 @@ class BambuMQTTClient:
                     "sequence_id": str(self._sequence_id),
                 }
             }
+            # Only the first light is watched: a printer without a second one
+            # may refuse or ignore chamber_light2, which says nothing about
+            # whether its light switched.
+            if led_node == "chamber_light":
+                self._acks.note_publish(command["system"]["sequence_id"], "ledctrl")
             self._client.publish(self.topic_publish, json.dumps(command), qos=1)
         logger.info("[%s] Set chamber lights %s (seq=%s)", self.serial_number, "on" if on else "off", self._sequence_id)
         return True
