@@ -2993,8 +2993,35 @@ export interface PrintBatch {
   plates: PrintBatchPlateProgress[];
 }
 
+export type MacroEvent = 'print_started' | 'layer_reached';
+
+/** A printer action run when a print reaches an event, opted into per job. */
+export interface MacroInput {
+  name: string;
+  description?: string | null;
+  event: MacroEvent;
+  mqtt_action: string;
+  mqtt_action_param?: string | null;
+  trigger_layer?: number | null;
+  delay_seconds: number;
+  printer_models: string[];
+  enabled: boolean;
+}
+
+export interface Macro extends MacroInput {
+  id: number;
+  action_type: string;
+}
+
+export interface MacroMeta {
+  events: MacroEvent[];
+  actions: { id: string; label: string; default: string; choices: { value: string; label: string }[] }[];
+}
+
 export interface PrintQueueItemCreate {
   printer_id?: number | null;  // null = unassigned
+  // Event macros (ids) to run for this job; none run unless ticked here.
+  selected_macro_ids?: number[] | null;
   target_model?: string | null;  // Target printer model (mutually exclusive with printer_id)
   target_location?: string | null;  // Target location filter (only used with target_model)
   filament_overrides?: Array<{ slot_id: number; type: string; color: string; color_name?: string; tray_info_idx?: string; force_color_match?: boolean }> | null;
@@ -7667,6 +7694,16 @@ export const api = {
       method: 'POST',
     }),
   getUpdateStatus: () => request<UpdateStatus>('/updates/status'),
+
+  // Event macros
+  getMacroMeta: () => request<MacroMeta>('/macros/meta'),
+  getMacros: (params: { enabledOnly?: boolean } = {}) =>
+    request<Macro[]>(`/macros/${params.enabledOnly ? '?enabled_only=true' : ''}`),
+  createMacro: (data: MacroInput) =>
+    request<Macro>('/macros/', { method: 'POST', body: JSON.stringify(data) }),
+  updateMacro: (id: number, data: MacroInput) =>
+    request<Macro>(`/macros/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+  deleteMacro: (id: number) => request<void>(`/macros/${id}`, { method: 'DELETE' }),
 
   // Maintenance
   getMaintenanceTypes: () => request<MaintenanceType[]>('/maintenance/types'),

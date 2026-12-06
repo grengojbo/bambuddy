@@ -28,6 +28,7 @@ import { FilamentMapping } from './FilamentMapping';
 import { FilamentOverride } from './FilamentOverride';
 import { PlateSelector } from './PlateSelector';
 import { PrinterSelector } from './PrinterSelector';
+import { EventMacros } from './EventMacros';
 import { PrintOptionsPanel } from './PrintOptions';
 import { ScheduleOptionsPanel } from './ScheduleOptions';
 import { VariantCandidates, type VariantCandidate } from './VariantCandidates';
@@ -177,6 +178,7 @@ export function PrintModal({
   // multi-plate file, where it replaces the single global Quantity field.
   const [plateQuantities, setPlateQuantities] = useState<Record<number, number>>({});
 
+  const [selectedMacroIds, setSelectedMacroIds] = useState<number[]>([]);
   const [printOptions, setPrintOptions] = useState<PrintOptions>(() => {
     if (mode === 'edit-queue-item' && queueItem) {
       return {
@@ -1468,6 +1470,7 @@ export function PrintModal({
           ? true
           : undefined,
       ams_mapping: printerId ? getMappingForPrinter(printerId, plateId) : undefined,
+      selected_macro_ids: selectedMacroIds.length ? selectedMacroIds : undefined,
       // Rack positions per filament group (#1784). Only sent in printer mode:
       // in model mode the target printer is not known yet, and the rack it
       // will be dispatched to cannot be validated against here. The dispatcher
@@ -2123,6 +2126,18 @@ export function PrintModal({
                 onChange={setPrintOptions}
                 defaultExpanded={!!initialSelectedPrinterIds?.length}
                 showDualNozzleOptions={showDualNozzleOptions}
+              />
+            )}
+
+            {mode === 'create' && !isCrossModel && (effectivePrinterCount > 0 || (assignmentMode === 'model' && targetModel)) && (
+              <EventMacros
+                models={
+                  effectivePrinterCount > 0
+                    ? selectedPrinters.map((id) => printers?.find((p) => p.id === id)?.model)
+                    : [targetModel]
+                }
+                selected={selectedMacroIds}
+                onChange={setSelectedMacroIds}
               />
             )}
 
