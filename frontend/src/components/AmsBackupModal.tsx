@@ -37,9 +37,10 @@ interface AmsBackupModalProps {
   pending: boolean;
   onToggle: (next: boolean) => void;
   onClose: () => void;
-  /** Bambu Studio's "AMS Settings". Shown only once the printer has reported
-   *  all three: the command carries all of them, so an unknown one would be
-   *  overwritten with a guess. */
+  /** Bambu Studio's "AMS Settings". Shown once the printer has reported both
+   *  RFID-read flags. The remaining-filament flag is optional: P1S and A1 mini
+   *  firmware never report it, so its row is hidden and the command carries
+   *  false for it (those printers report no remaining estimate anyway). */
   userSettings?: {
     insertionRead: boolean | null | undefined;
     startupRead: boolean | null | undefined;
@@ -256,17 +257,20 @@ export function AmsBackupModal({
   const isOn = state === true;
   const isUnknown = state === null;
 
+  // The command carries all three flags, so the two RFID-read ones must be
+  // known: a guess would overwrite the printer's real value.
   const knownUserSettings: AmsUserSettings | null =
     userSettings &&
     typeof userSettings.insertionRead === 'boolean' &&
-    typeof userSettings.startupRead === 'boolean' &&
-    typeof userSettings.remainCapacity === 'boolean'
+    typeof userSettings.startupRead === 'boolean'
       ? {
           insertionRead: userSettings.insertionRead,
           startupRead: userSettings.startupRead,
-          remainCapacity: userSettings.remainCapacity,
+          remainCapacity: userSettings.remainCapacity === true,
         }
       : null;
+  const remainReported = typeof userSettings?.remainCapacity === 'boolean';
+  const userSettingRows = USER_SETTING_ROWS.filter((row) => row.key !== 'remainCapacity' || remainReported);
 
   return (
     <div
@@ -337,7 +341,7 @@ export function AmsBackupModal({
               {t('printers.amsSettings.title')}
             </div>
             <div className="flex flex-col gap-3">
-              {USER_SETTING_ROWS.map((row) => (
+              {userSettingRows.map((row) => (
                 <div key={row.key} className="flex items-center justify-between">
                   <div className="min-w-0 mr-3">
                     <div className="text-sm font-medium" style={{ color: textPrimary }}>
