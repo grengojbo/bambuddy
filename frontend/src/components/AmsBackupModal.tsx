@@ -22,6 +22,7 @@ import type { AmsUserSettings } from '../api/client';
 import {
   computeBackupGroups,
   isAms3hUnit,
+  isAms3pUnit,
   isAmsHtUnit,
   normalizeColor,
   type AmsUnitLike,
@@ -63,6 +64,7 @@ const USER_SETTING_ROWS = [
  */
 function formatSlotLabel(amsId: number, slotIdx: number): string {
   if (isAms3hUnit({ id: amsId })) return `3H·${slotIdx + 1}`;
+  if (isAms3pUnit({ id: amsId })) return `3P·${slotIdx + 1}`;
   const isHt = isAmsHtUnit(amsId);
   const normalizedId = amsId >= 128 ? amsId - 128 : amsId;
   const letter = String.fromCharCode(65 + normalizedId);
