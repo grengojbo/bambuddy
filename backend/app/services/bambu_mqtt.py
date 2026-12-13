@@ -7703,7 +7703,10 @@ class BambuMQTTClient:
         self._xcam_hold_start["ams_user_setting"] = time.time()
         self.state.ams_insertion_read = bool(insertion_read)
         self.state.ams_startup_read = bool(startup_read)
-        self.state.ams_remain_capacity = bool(remain_capacity)
+        # P1S and A1 mini never report calibrate_remain_flag; keep it unknown
+        # there so the UI does not start showing a toggle with a guessed value.
+        if self.state.ams_remain_capacity is not None:
+            self.state.ams_remain_capacity = bool(remain_capacity)
         return True
 
     def set_ams_filament_backup(self, enabled: bool) -> bool:

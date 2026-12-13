@@ -67,6 +67,24 @@ class TestSettingThem:
         assert sent["calibrate_remain_flag"] is True
         assert sent["sequence_id"] != "0"
 
+    def test_unreported_remain_flag_stays_unknown(self):
+        # P1S and A1 mini never report calibrate_remain_flag. Setting the other
+        # two must not make the UI show a remain toggle with a guessed value.
+        client = _client()
+        _push(client, insert_flag=True, power_on_flag=False)
+
+        client.set_ams_user_setting(insertion_read=True, startup_read=True, remain_capacity=False)
+
+        assert _flags(client) == (True, True, None)
+
+    def test_reported_remain_flag_follows_the_command(self):
+        client = _client()
+        _push(client, insert_flag=True, power_on_flag=False, calibrate_remain_flag=False)
+
+        client.set_ams_user_setting(insertion_read=True, startup_read=True, remain_capacity=True)
+
+        assert _flags(client) == (True, True, True)
+
     def test_not_connected(self):
         client = _client()
         client.state.connected = False
