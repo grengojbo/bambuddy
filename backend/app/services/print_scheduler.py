@@ -96,6 +96,7 @@ from backend.app.services.ha_sensor_manager import ha_sensor_manager
 from backend.app.services.inventory_stock import StockEntry, inventory_stock, stock_in
 from backend.app.services.mqtt_relay import mqtt_relay
 from backend.app.services.notification_service import notification_service
+from backend.app.services.nozzle_hardness import nozzle_hardness_message, plate_hrc_requirements
 from backend.app.services.plate_changer import is_count_pending, is_count_unknown
 from backend.app.services.print_cost_estimate import estimate_queue_source_cost
 from backend.app.services.printer_manager import (
@@ -12047,6 +12048,11 @@ class PrintScheduler:
             mismatch_msg = _extruder_mismatch_message(
                 nozzle_status,
                 extract_extruder_nozzles_from_3mf(file_path, plate_id=_effective_plate_id(item.plate_id, file_path)),
+            )
+        if not mismatch_msg:
+            # Abrasive filament on a nozzle softer than it needs (required_nozzle_HRC).
+            mismatch_msg = nozzle_hardness_message(
+                nozzle_status, plate_hrc_requirements(file_path, _effective_plate_id(item.plate_id, file_path))
             )
         if mismatch_msg:
             if not await self._fail_dispatch(db, item, mismatch_msg):
