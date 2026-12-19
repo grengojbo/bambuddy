@@ -1,4 +1,5 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { isSlicedLibraryFile } from '../../utils/libraryFiles';
 import { AlertCircle, AlertTriangle, Eraser, Layers, Loader2, Pencil, Printer, ThumbsUp, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -56,6 +57,7 @@ import type {
 import { DEFAULT_PRINT_OPTIONS, DEFAULT_SCHEDULE_OPTIONS } from './types';
 import { NumberInput } from '../NumberInput';
 import { hasGcodeSnippets, useUiSettings } from '../../hooks/useUiSettings';
+import { supportsNozzleOffsetCali } from '../../utils/printerModel';
 
 /** Same filament: type ignoring case, colour as RRGGBB ignoring `#`, case and alpha. */
 function isSameFilament(a: { type: string; color: string }, b: { type: string; color: string }): boolean {
@@ -118,7 +120,7 @@ export function PrintModal({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { showToast } = useToast();
-  const { hasPermission, hasAnyPermission, user } = useAuth();
+  const { hasPermission, hasAnyPermission, canModify, user } = useAuth();
   const filamentPolicies = useFilamentPolicies();
   // Their jobs wait for someone to start them (#1620); the server enforces it,
   // this keeps the request and the dialog honest about it.
@@ -552,6 +554,24 @@ export function PrintModal({
     enabled: isLibraryFile && !!libraryFileId,
     refetchOnMount: 'always',
   });
+
+  // "Remove from the library once it has started printing" (#3880): opt-in, off by default, for a single sliced
+  // library file. Uses the queue's cleanup_library_after_dispatch (the archive keeps a copy). Hidden where it would
+  // do nothing or isn't the user's call: a user who may not delete this file (same check as the File Manager's
+  // Delete), external files (the scheduler never deletes those), multi-file / variant jobs, and the Direct-Print
+  // flow, which already sets cleanup itself when the user may delete the file.
+  const [removeAfterStart, setRemoveAfterStart] = useState(false);
+  const offerLibraryCleanup =
+    mode === 'create' &&
+    isLibraryFile &&
+    !isMultiFile &&
+    !cleanupLibraryAfterDispatch &&
+    !!libraryFileDetails &&
+    !libraryFileDetails.is_external &&
+    isSlicedLibraryFile(libraryFileDetails) &&
+    canModify('library', 'delete', libraryFileDetails.created_by_id);
+  // Unchanged when the box isn't ticked: the prop's own value (usually undefined, so the field is omitted).
+  const cleanupAfterDispatch = offerLibraryCleanup && removeAfterStart ? true : cleanupLibraryAfterDispatch;
 
   // "Clears plate automatically" is decided once it was seeded from the single
   // file / archive / queue item it applies to, or the user touched the pill.
@@ -1350,7 +1370,10 @@ export function PrintModal({
             ? multiPrinterMapping.printerResults.find((result) => result.printerId === printerId)?.status
             : printerStatus;
 
-          const loadedFilaments = buildLoadedFilaments(printerStatusForWarning);
+          // The slot labels name an external input by its user-given name (#3874);
+          // the mapping hook fetched the names for every selected printer.
+          const externalSlotsForWarning = multiPrinterMapping.printerResults.find((result) => result.printerId === printerId)?.externalSlots;
+          const loadedFilaments = buildLoadedFilaments(printerStatusForWarning, undefined, undefined, externalSlotsForWarning);
           const slotLabelByTray = new Map(loadedFilaments.map((f) => [f.globalTrayId, f.label]));
           // Slots the backend could price. A slot missing here is one with no
           // inventory binding, or one whose Spoolman spool it could not read —
@@ -1765,7 +1788,7 @@ export function PrintModal({
               clears_plate: clearsPlatePayload,
               project_id: projectId ?? undefined,
               cost_center_id: billingEnabled ? selectedCostCenterId : undefined,
-              cleanup_library_after_dispatch: cleanupLibraryAfterDispatch,
+              cleanup_library_after_dispatch: cleanupAfterDispatch,
             };
             if (useStagger) {
               const groupIndex = Math.floor(printerIndex / scheduleOptions.staggerGroupSize);
@@ -1963,7 +1986,7 @@ export function PrintModal({
       cost_center_id: billingEnabled ? selectedCostCenterId : undefined,
       estimated_cost: billingEnabled && selectedCostCenterId != null ? plateEstimatedCost : undefined,
       batch_id: autoBatchId ?? undefined,
-      cleanup_library_after_dispatch: cleanupLibraryAfterDispatch,
+      cleanup_library_after_dispatch: cleanupAfterDispatch,
       };
     };
 
@@ -2410,22 +2433,17 @@ export function PrintModal({
     }
   }
 
-  // Dual-nozzle gate for the Nozzle Offset Calibration toggle (#1682).
-  // Mirrors backend `DUAL_NOZZLE_MODELS` so model-based assignment can show
-  // the toggle without a specific printer selected. For printer-mode we rely
-  // on the canonical `nozzle_count` field auto-detected from MQTT.
-  const DUAL_NOZZLE_MODELS = useMemo(
-    () => new Set(['H2D', 'H2DPRO', 'H2C', 'X2D']),
-    [],
-  );
+  // Gate for the Nozzle Offset Calibration toggle (#1682): two-nozzle
+  // printers and the H3C / P3C (#3886). Model-based assignment goes by the
+  // model; printer mode also by the `nozzle_count` detected from MQTT.
   const showDualNozzleOptions = useMemo(() => {
-    if (assignmentMode === 'model') {
-      if (!targetModel) return false;
-      return DUAL_NOZZLE_MODELS.has(targetModel.toUpperCase().replace(/[\s-]/g, ''));
-    }
+    if (assignmentMode === 'model') return supportsNozzleOffsetCali(targetModel);
     if (!printers || selectedPrinters.length === 0) return false;
-    return selectedPrinters.some(id => printers.find(p => p.id === id)?.nozzle_count === 2);
-  }, [assignmentMode, targetModel, printers, selectedPrinters, DUAL_NOZZLE_MODELS]);
+    return selectedPrinters.some(id => {
+      const printer = printers.find(p => p.id === id);
+      return !!printer && supportsNozzleOffsetCali(printer.model, printer.nozzle_count);
+    });
+  }, [assignmentMode, targetModel, printers, selectedPrinters]);
 
   return (
     <div
@@ -2878,6 +2896,24 @@ export function PrintModal({
                   </span>
                 )}
               </div>
+            )}
+
+            {offerLibraryCleanup && (
+              <label className="flex items-start gap-2 text-sm text-bambu-gray cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 accent-bambu-green"
+                  checked={removeAfterStart}
+                  onChange={(e) => setRemoveAfterStart(e.target.checked)}
+                  data-testid="remove-after-start"
+                />
+                <span>
+                  {t(
+                    'printModal.removeAfterStart',
+                    'Remove from the library once it has started printing (the archive keeps it)',
+                  )}
+                </span>
+              </label>
             )}
 
             {/* Schedule options */}
