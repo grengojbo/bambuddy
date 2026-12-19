@@ -4,11 +4,13 @@ import asyncio
 import json
 import logging
 import re
-from dataclasses import dataclass
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.routes.library import (
@@ -24,12 +26,14 @@ from backend.app.core.auth import ApiKeyActor
 from backend.app.core.config import settings as app_settings
 from backend.app.core.printer_scope import PrinterScope
 from backend.app.models.filament_calibration import FilamentCalibration
+from backend.app.models.print_queue import PrintQueueItem
 from backend.app.models.printer import Printer
 from backend.app.models.spool_assignment import SpoolAssignment
 from backend.app.models.user import User
 from backend.app.schemas.filament_calibration import PAPatternStartRequest
 from backend.app.schemas.print_queue import PrintQueueItemCreate
 from backend.app.schemas.slicer import ORCA_ONLY_BED_TYPES
+from backend.app.services.bambu_mqtt import KProfileReadError
 from backend.app.services.calib_asset import pa_pattern_asset
 from backend.app.services.calib_pa_pattern import build_pa_pattern_3mf, pa_pattern_right_edge
 from backend.app.services.calib_preset_overrides import (
@@ -37,6 +41,8 @@ from backend.app.services.calib_preset_overrides import (
     apply_pa_pattern_printer_overrides,
     apply_pa_pattern_process_overrides,
 )
+from backend.app.services.filament_calibration_kprofile import KProfileWriteError, write_and_select
+from backend.app.services.filament_calibration_photo import camera_fallback, store_photo, validate_photo
 from backend.app.services.filament_calibration_slot import slot_tray
 from backend.app.services.plate_thumbnail import inject_plate_thumbnails_if_missing
 from backend.app.services.preset_resolver import resolve_preset_ref
@@ -69,6 +75,10 @@ _BED_WIDTH_MM = {"A1 Mini": 180.0}
 _DEFAULT_BED_WIDTH_MM = 256.0
 _BED_MARGIN_MM = 5.0
 
+# One write to a printer's K table at a time: each one is a delete, an add and
+# several reads, and a second tap on Save must find the first one's result.
+_printer_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
 # Set by the user's own action; the queue has no say in them any more.
 _RESULT_STATUSES = frozenset({"saved", "saved_not_selected", "discarded"})
 
@@ -94,6 +104,43 @@ def effective_status(stored: str, queue_status: str | None) -> str:
     if queue_status is None:
         return stored if stored in ("printed", "failed") else "cancelled"
     return _STATUS_BY_QUEUE.get(queue_status, stored)
+
+
+async def with_status(
+    db: AsyncSession, calibrations: Sequence[FilamentCalibration]
+) -> list[tuple[FilamentCalibration, str, str | None]]:
+    """Each calibration with its effective status and its queue item's own.
+
+    A print found finished is recorded as such, so it can still be evaluated
+    once the queue history is cleared.
+    """
+    item_ids = [c.queue_item_id for c in calibrations if c.queue_item_id is not None]
+    rows = (
+        await db.execute(select(PrintQueueItem.id, PrintQueueItem.status).where(PrintQueueItem.id.in_(item_ids)))
+        if item_ids
+        else []
+    )
+    queue = {row.id: row.status for row in rows}
+    result = []
+    changed = False
+    for calibration in calibrations:
+        queue_status = queue.get(calibration.queue_item_id)
+        status = effective_status(calibration.status, queue_status)
+        if status in ("printed", "failed") and calibration.status != status:
+            calibration.status = status
+            changed = True
+        result.append((calibration, status, queue_status))
+    if changed:
+        await db.commit()
+    return result
+
+
+async def get_calibration(db: AsyncSession, cal_id: int) -> FilamentCalibration:
+    """The calibration as the database has it now, or a 404."""
+    calibration = await db.get(FilamentCalibration, cal_id, populate_existing=True)
+    if calibration is None:
+        raise HTTPException(404, "Calibration not found")
+    return calibration
 
 
 @dataclass(frozen=True)
@@ -218,6 +265,120 @@ async def start_pa_pattern(
     await db.commit()
     await db.refresh(calibration)
     return calibration
+
+
+async def save_result(
+    db: AsyncSession,
+    user: User | None,
+    cal_id: int,
+    *,
+    k_value: float,
+    replace_slot_id: int | None,
+    photo: tuple[str, bytes] | None,
+) -> FilamentCalibration:
+    """Write the picked K to the printer, select it on the slot, keep the photo.
+
+    ``photo`` is (content type, bytes). Whatever goes wrong before the K is on
+    the printer leaves the calibration as it was, to be tried again;
+    ``KProfileTableFull`` passes through for the caller to offer the choice.
+    """
+    extension = validate_photo(*photo) if photo else None
+    calibration = await get_calibration(db, cal_id)
+    async with _printer_locks[calibration.printer_id]:
+        calibration = await get_calibration(db, cal_id)
+        [(_, status, _)] = await with_status(db, [calibration])
+        if status != "printed":
+            raise HTTPException(409, f"A result can be saved once the test is printed; this one is {status}")
+        if not 0 < k_value <= 2:
+            raise HTTPException(422, "K must be above 0 and at most 2")
+        client = printer_manager.get_client(calibration.printer_id)
+        if not client or not client.state.connected:
+            raise HTTPException(400, "Printer not connected")
+
+        now = datetime.now(UTC).replace(tzinfo=None)
+        name = f"{(calibration.filament_preset or calibration.material_type)[:40]} PA {now.date().isoformat()}"
+        try:
+            outcome = await write_and_select(
+                db,
+                user,
+                printer_id=calibration.printer_id,
+                client=client,
+                ams_id=calibration.ams_id,
+                tray_id=calibration.tray_id,
+                filament_id=calibration.filament_id,
+                name=name,
+                k_value=k_value,
+                nozzle_diameter=calibration.nozzle_diameter,
+                replace_slot_id=replace_slot_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except KProfileWriteError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        except KProfileReadError as exc:
+            raise HTTPException(504, "The printer did not answer the K-profile request") from exc
+
+        # Selecting on the slot may have rolled the session back, which expires the row.
+        calibration = await get_calibration(db, cal_id)
+        calibration.status = "saved" if outcome.selected else "saved_not_selected"
+        calibration.result_value = k_value
+        calibration.result_json = json.dumps(asdict(outcome))
+        calibration.kprofile_name = name
+        calibration.completed_at = now
+        # Before the photo: the camera can take a while, and the K is on the printer by now.
+        await db.commit()
+
+    await _attach_photo(db, calibration, photo[1] if photo else None, extension)
+    return calibration
+
+
+async def _attach_photo(
+    db: AsyncSession, calibration: FilamentCalibration, uploaded: bytes | None, extension: str | None
+) -> None:
+    """Store the uploaded photo, or a camera frame. Never fails the result it belongs to."""
+    data, source = uploaded, "upload"
+    if data is None:
+        printer = await db.get(Printer, calibration.printer_id)
+        data, source, extension = await camera_fallback(printer) if printer else None, "camera", ".jpg"
+    if not data:
+        return
+    try:
+        path = await store_photo(calibration.id, data, extension or ".jpg")
+    except OSError:
+        logger.exception("Could not store the photo of calibration %s", calibration.id)
+        return
+    calibration.photo_path = path
+    calibration.photo_source = source
+    await db.commit()
+
+
+async def discard(db: AsyncSession, cal_id: int) -> FilamentCalibration:
+    """Close a calibration without a result. Its queued print is left to the queue."""
+    calibration = await get_calibration(db, cal_id)
+    async with _printer_locks[calibration.printer_id]:
+        calibration = await get_calibration(db, cal_id)
+        if calibration.status.startswith("saved"):
+            raise HTTPException(409, "This calibration already has a saved result")
+        calibration.status = "discarded"
+        await db.commit()
+    return calibration
+
+
+async def suggest(db: AsyncSession, material_type: str, nozzle_diameter: str, limit: int = 5) -> list[float]:
+    """K values saved for this material and nozzle, newest first."""
+    values = await db.scalars(
+        select(FilamentCalibration.result_value)
+        .where(
+            FilamentCalibration.mode == PA_PATTERN,
+            FilamentCalibration.status.in_(("saved", "saved_not_selected")),
+            FilamentCalibration.result_value.is_not(None),
+            func.lower(FilamentCalibration.material_type) == material_type.lower(),
+            FilamentCalibration.nozzle_diameter == nozzle_diameter,
+        )
+        .order_by(FilamentCalibration.completed_at.desc(), FilamentCalibration.id.desc())
+        .limit(limit)
+    )
+    return list(values)
 
 
 def _connected_single_nozzle_state(printer: Printer):
