@@ -165,7 +165,8 @@ async function request<T>(
   options: RequestInit = {}
 ): Promise<T> {
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
+    // The browser writes a multipart body's Content-Type, boundary included.
+    ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
     ...options.headers as Record<string, string>,
   };
 
@@ -3594,6 +3595,63 @@ export interface SlotPresetMapping {
   // Filament id the slot was configured with alongside this preset; null for
   // rows that predate it or whose writer did not know it (#3216).
   tray_info_idx?: string | null;
+}
+
+// Filament calibration: a test print sliced by Bambuddy, and the value read off it
+export type FilamentCalibrationStatus =
+  | 'queued'
+  | 'printing'
+  | 'printed'
+  | 'failed'
+  | 'cancelled'
+  | 'saved'
+  | 'saved_not_selected'
+  | 'discarded';
+
+export interface FilamentCalibration {
+  id: number;
+  printer_id: number;
+  mode: string;
+  material_type: string;
+  filament_id: string;
+  filament_preset: string | null;
+  spool_id: number | null;
+  ams_id: number;
+  tray_id: number;
+  nozzle_diameter: string;
+  params_json: string;
+  library_file_id: number | null;
+  queue_item_id: number | null;
+  status: FilamentCalibrationStatus;
+  queue_status: string | null;
+  result_value: number | null;
+  result_json: string | null;
+  has_photo: boolean;
+  photo_source: 'upload' | 'camera' | null;
+  kprofile_name: string | null;
+  created_by_id: number | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface PaPatternStartRequest {
+  printer_id: number;
+  ams_id: number;
+  tray_id: number;
+  printer_preset: PresetRef;
+  process_preset: PresetRef;
+  filament_preset: PresetRef;
+  bed_type?: string;
+  spec: { start: number; end: number; step: number };
+}
+
+/** A K profile the user may give up when the printer's table is full. */
+export interface KProfileReplaceCandidate {
+  slot_id: number;
+  name: string;
+  filament_id: string;
+  k_value: string;
+  suggested: boolean;
 }
 
 // Filament types
@@ -7658,6 +7716,37 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ setting_id: settingId, note }),
     }),
+
+  // Filament calibration
+  startPaPattern: (data: PaPatternStartRequest) =>
+    request<FilamentCalibration>('/filament-calibrations/pa-pattern', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  listFilamentCalibrations: (filters: { printerId?: number; materialType?: string; mode?: string } = {}) => {
+    const params = new URLSearchParams();
+    if (filters.printerId !== undefined) params.set('printer_id', String(filters.printerId));
+    if (filters.materialType) params.set('material_type', filters.materialType);
+    if (filters.mode) params.set('mode', filters.mode);
+    return request<FilamentCalibration[]>(`/filament-calibrations/?${params}`);
+  },
+  getFilamentCalibration: (id: number) => request<FilamentCalibration>(`/filament-calibrations/${id}`),
+  suggestK: (materialType: string, nozzleDiameter = '0.4') =>
+    request<{ values: number[] }>(
+      `/filament-calibrations/suggest?${new URLSearchParams({ material_type: materialType, nozzle_diameter: nozzleDiameter })}`,
+    ),
+  getReplaceCandidates: (id: number) =>
+    request<KProfileReplaceCandidate[]>(`/filament-calibrations/${id}/replace-candidates`),
+  saveCalibrationResult: (id: number, result: { kValue: number; replaceSlotId?: number; photo?: File }) => {
+    const form = new FormData();
+    form.append('k_value', String(result.kValue));
+    if (result.replaceSlotId !== undefined) form.append('replace_slot_id', String(result.replaceSlotId));
+    if (result.photo) form.append('photo', result.photo);
+    return request<FilamentCalibration>(`/filament-calibrations/${id}/result`, { method: 'POST', body: form });
+  },
+  discardCalibration: (id: number) =>
+    request<FilamentCalibration>(`/filament-calibrations/${id}/discard`, { method: 'POST' }),
+  calibrationPhotoUrl: (id: number) => withMediaToken(`${API_BASE}/filament-calibrations/${id}/photo`),
 
   // Slot Preset Mappings
   getSlotPresets: (printerId: number) => slotPresetsBatch(printerId),
