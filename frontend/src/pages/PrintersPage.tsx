@@ -203,6 +203,7 @@ import { AssignSpoolModal } from '../components/AssignSpoolModal';
 import { hasRfidTag, type RfidTag } from '../utils/rfidTagLink';
 import { LinkTagModal, type LinkTagTarget } from '../components/LinkTagModal';
 import { ConfigureAmsSlotModal } from '../components/ConfigureAmsSlotModal';
+import { FilamentCalibrationModal, type CalibrationSlot } from '../components/FilamentCalibrationModal';
 import { useToast } from '../contexts/ToastContext';
 import { ChamberLight } from '../components/icons/ChamberLight';
 import { PlateClearedIcon } from '../components/icons/PlateClearedIcon';
@@ -2485,6 +2486,7 @@ function PrinterCard({
     savedPresetId?: string;
     label?: string;
   } | null>(null);
+  const [calibrationSlot, setCalibrationSlot] = useState<{ slot: CalibrationSlot; label: string } | null>(null);
   const [showFirmwareModal, setShowFirmwareModal] = useState(false);
   const [plateCheckResult, setPlateCheckResult] = useState<{
     is_empty: boolean;
@@ -3992,6 +3994,23 @@ function PrinterCard({
       openCameraIn(mode);
     },
   }));
+  // PA calibration covers one-nozzle printers only.
+  const calibrateSlot = (amsId: number, trayId: number, tray: AMSTray | undefined, label: string) => {
+    const supported = printer.nozzle_count !== 2 && status?.temperatures?.nozzle_2 === undefined && !trayLayout.rack;
+    const allowed = (hasPermission('printers:control') && hasPermission('queue:create')) || hasPermission('kprofiles:update');
+    if (!supported || !allowed || !tray?.tray_type) return undefined;
+    return () => setCalibrationSlot({
+      label,
+      slot: {
+        amsId,
+        trayId,
+        trayType: tray.tray_type || undefined,
+        trayColor: tray.tray_color || undefined,
+        traySubBrands: tray.tray_sub_brands || undefined,
+        trayInfoIdx: tray.tray_info_idx || undefined,
+      },
+    });
+  };
   const renderAmsSlotActions = ({
     amsId,
     slotId,
@@ -6314,6 +6333,7 @@ function PrinterCard({
                                             isAssigned: !!assignment || isBambuLabSpool(tray),
                                           };
                                         })()}
+                                        onCalibrate={calibrateSlot(ams.id, slotIdx, tray, t('configureAmsSlot.slotLabel', { ams: cardLabel, slot: slotIdx + 1 }))}
                                         configureSlot={{
                                           enabled: hasPermission('printers:control'),
                                           onConfigure: () => setConfigureSlotModal({
@@ -6731,6 +6751,7 @@ function PrinterCard({
                                         isAssigned: !!assignment || isBambuLabSpool(tray),
                                       };
                                     })()}
+                                    onCalibrate={calibrateSlot(ams.id, htSlotId, tray, getAmsLabel(ams.id))}
                                     configureSlot={{
                                       enabled: hasPermission('printers:control'),
                                       onConfigure: () => setConfigureSlotModal({
@@ -7047,6 +7068,7 @@ function PrinterCard({
                                           isAssigned: !!assignment || isBambuLabSpool(extTray),
                                         };
                                       })()}
+                                      onCalibrate={calibrateSlot(255, slotTrayId, extTray, extLabel || t('printers.external'))}
                                       configureSlot={{
                                         enabled: hasPermission('printers:control'),
                                         onConfigure: () => setConfigureSlotModal({
@@ -7964,6 +7986,17 @@ function PrinterCard({
             // Printer status will update automatically via WebSocket when AMS data changes
             queryClient.invalidateQueries({ queryKey: ['printerStatus', printer.id] });
           }}
+        />
+      )}
+
+      {calibrationSlot && (
+        <FilamentCalibrationModal
+          printerId={printer.id}
+          printerModel={mapModelCode(printer.model) || undefined}
+          nozzleDiameter={resolveSlotNozzleDiameter(status, calibrationSlot.slot.amsId, calibrationSlot.slot.trayId)}
+          slot={calibrationSlot.slot}
+          slotLabel={calibrationSlot.label}
+          onClose={() => setCalibrationSlot(null)}
         />
       )}
 
