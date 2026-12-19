@@ -90,3 +90,43 @@ async def test_a_deleted_queue_item_is_let_go(db_session, printer_factory, bulk)
     await db_session.refresh(row)
 
     assert row.queue_item_id is None
+
+
+@pytest.mark.parametrize(
+    ("queue_status", "stored", "expected"),
+    [
+        ("completed", "queued", "printed"),
+        ("failed", "queued", "failed"),
+        ("pending", "queued", "queued"),
+        ("cancelled", "queued", "queued"),
+        ("completed", "discarded", "discarded"),
+    ],
+)
+async def test_deleting_a_finished_job_records_its_outcome(db_session, printer_factory, queue_status, stored, expected):
+    """Nobody may have looked at the calibration before the queue history was cleared."""
+    from backend.app.models import FilamentCalibration
+    from backend.app.models.print_queue import PrintQueueItem
+
+    printer = await printer_factory()
+    item = PrintQueueItem(printer_id=printer.id, status=queue_status)
+    db_session.add(item)
+    await db_session.flush()
+    row = FilamentCalibration(
+        printer_id=printer.id,
+        mode="pa_pattern",
+        material_type="PLA",
+        filament_id="GFL99",
+        ams_id=0,
+        tray_id=0,
+        nozzle_diameter="0.4",
+        queue_item_id=item.id,
+        status=stored,
+    )
+    db_session.add(row)
+    await db_session.commit()
+
+    await db_session.delete(item)
+    await db_session.commit()
+    await db_session.refresh(row)
+
+    assert (row.status, row.queue_item_id) == (expected, None)

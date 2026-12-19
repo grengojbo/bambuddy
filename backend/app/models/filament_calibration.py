@@ -2,10 +2,11 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, event, func, update
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.core.database import Base
+from backend.app.models.print_queue import PrintQueueItem
 
 
 class FilamentCalibration(Base):
@@ -50,3 +51,20 @@ class FilamentCalibration(Base):
     created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+@event.listens_for(PrintQueueItem, "before_delete")
+def _keep_outcome_of_deleted_job(_mapper, connection, item: PrintQueueItem) -> None:
+    """Record how the print ended before its queue row goes.
+
+    The status is otherwise read from that row, and clearing the queue history
+    before anyone opened the calibration would turn a finished print into a
+    cancelled one, with no way left to save its result.
+    """
+    outcome = {"completed": "printed", "failed": "failed"}.get(item.status)
+    if outcome:
+        connection.execute(
+            update(FilamentCalibration)
+            .where(FilamentCalibration.queue_item_id == item.id, FilamentCalibration.status == "queued")
+            .values(status=outcome)
+        )
