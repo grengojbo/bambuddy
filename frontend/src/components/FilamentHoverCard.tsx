@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, useLayoutEffect, type ReactNode } from 're
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Droplets, Copy, Check, Settings2, Package, Unlink, Tag } from 'lucide-react';
+import { Droplets, Copy, Check, Settings2, Gauge, Package, Unlink, Tag } from 'lucide-react';
 import { isLightColor, resolveSpoolColorName } from '../utils/colors';
 import { buildFilamentBackground, parseStops } from './filamentSwatchHelpers';
 
@@ -73,6 +73,8 @@ interface FilamentHoverCardProps {
   spoolman?: SpoolmanConfig;
   inventory?: InventoryConfig;
   configureSlot?: ConfigureSlotConfig;
+  /** Opens the PA calibration of the slot's filament; absent where it can't run. */
+  onCalibrate?: () => void;
   actions?: ReactNode;
 }
 
@@ -202,7 +204,7 @@ function useSlotCard(disabled = false) {
  * A hover card that displays filament details when hovering over AMS slots.
  * Replaces the basic browser tooltip with a styled popover.
  */
-export function FilamentHoverCard({ data, children, disabled, className = '', spoolman, inventory, configureSlot, actions }: FilamentHoverCardProps) {
+export function FilamentHoverCard({ data, children, disabled, className = '', spoolman, inventory, configureSlot, onCalibrate, actions }: FilamentHoverCardProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { isVisible, triggerRef, cardRef, triggerProps, hoverProps, dismiss } = useSlotCard(disabled);
@@ -673,6 +675,21 @@ export function FilamentHoverCard({ data, children, disabled, className = '', sp
                   >
                     <Settings2 className="w-3.5 h-3.5" />
                     {t('ams.configure')}
+                  </button>
+                </div>
+              )}
+              {onCalibrate && (
+                <div className={configureSlot?.enabled ? 'mt-1' : 'pt-2 mt-2 border-t border-bambu-dark-tertiary'}>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      dismiss();
+                      onCalibrate();
+                    }}
+                    className="w-full flex items-center justify-start gap-1.5 px-2 py-1.5 text-xs font-medium rounded transition-colors bg-bambu-blue/20 hover:bg-bambu-blue/40 text-bambu-blue"
+                  >
+                    <Gauge className="w-3.5 h-3.5" />
+                    {t('filamentCalibration.title')}
                   </button>
                 </div>
               )}
