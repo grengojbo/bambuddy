@@ -39,6 +39,9 @@ from backend.app.services.calib_3mf_writer import (
 from backend.app.services.calib_asset import CalibAsset
 from backend.app.services.calib_pa_pattern_generator import (
     PAPatternParams,
+    _glyph_tab_max_x,
+    _object_size_x,
+    _pattern_shift,
     generate_pa_pattern_layers,
 )
 
@@ -81,6 +84,16 @@ def _project_settings_patch(*, nozzle_diameter: float) -> dict[str, str]:
         # nozzle accel curves that would distort the K bands.
         "resonance_avoidance": "0",
     }
+
+
+def pa_pattern_right_edge(spec: PAPatternSpec, nozzle_diameter: float) -> float:
+    """X of the pattern's rightmost line, in mm from the bed's left edge.
+
+    Not in bamdude. The pattern is custom G-code, which the slicer does not
+    check against the bed, and each K step makes it wider.
+    """
+    params = PAPatternParams(start_pa=spec.start, end_pa=spec.end, step_pa=spec.step, nozzle_diameter=nozzle_diameter)
+    return max(params.start_x + _object_size_x(params) + _pattern_shift(params), _glyph_tab_max_x(params))
 
 
 def build_pa_pattern_3mf(asset: CalibAsset, spec_dict: dict) -> bytes:

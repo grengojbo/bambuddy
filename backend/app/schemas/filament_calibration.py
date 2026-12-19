@@ -1,6 +1,8 @@
 """Schemas for filament calibration."""
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from backend.app.schemas.slicer import BED_TYPES, PresetRef, canonical_bed_type
 
 
 class PAPatternSpec(BaseModel):
@@ -17,3 +19,24 @@ class PAPatternSpec(BaseModel):
         if self.end <= self.start:
             raise ValueError("end must be greater than start")
         return self
+
+
+class PAPatternStartRequest(BaseModel):
+    """Slice a PA pattern for one filament slot and queue it on that printer."""
+
+    printer_id: int
+    ams_id: int = Field(description="AMS unit id; 255 for the external spool.")
+    tray_id: int = Field(description="Slot in the unit; 0 for a single external spool.")
+    printer_preset: PresetRef
+    process_preset: PresetRef
+    filament_preset: PresetRef
+    bed_type: str = "Textured PEI Plate"
+    spec: PAPatternSpec = Field(default_factory=PAPatternSpec)
+
+    @field_validator("bed_type")
+    @classmethod
+    def _known_bed_type(cls, value: str) -> str:
+        name = canonical_bed_type(value)
+        if name not in BED_TYPES:
+            raise ValueError(f"Unknown bed type. Expected one of: {', '.join(sorted(BED_TYPES))}")
+        return name
