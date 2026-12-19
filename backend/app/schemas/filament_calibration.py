@@ -1,7 +1,8 @@
 """Schemas for filament calibration."""
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from backend.app.schemas.print_queue import UTCDatetime
 from backend.app.schemas.slicer import BED_TYPES, PresetRef, canonical_bed_type
 
 
@@ -50,3 +51,41 @@ class ReplaceCandidate(BaseModel):
     filament_id: str
     k_value: str
     suggested: bool = Field(description="The one to offer first: its filament is in no slot right now.")
+
+
+class FilamentCalibrationResponse(BaseModel):
+    """One calibration. ``status`` follows the queue until a result is saved."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    printer_id: int
+    mode: str
+    material_type: str
+    filament_id: str
+    filament_preset: str | None
+    spool_id: int | None
+    ams_id: int
+    tray_id: int
+    nozzle_diameter: str
+    params_json: str
+    library_file_id: int | None
+    queue_item_id: int | None
+    status: str = Field(
+        description="queued, printing, printed, failed, cancelled, saved, saved_not_selected or discarded"
+    )
+    queue_status: str | None = None
+    result_value: float | None
+    result_json: str | None
+    has_photo: bool = False
+    photo_source: str | None
+    kprofile_name: str | None
+    created_by_id: int | None
+    created_at: UTCDatetime
+    completed_at: UTCDatetime
+
+
+class KSuggestions(BaseModel):
+    """Saved K values for a material and nozzle, newest first."""
+
+    values: list[float]

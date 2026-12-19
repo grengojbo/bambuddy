@@ -41,6 +41,7 @@ from backend.app.api.routes import (
     connected_apps,
     discovery,
     external_links,
+    filament_calibration,
     filaments,
     finance,
     firmware,
@@ -13885,6 +13886,11 @@ async def auth_middleware(request, call_next):
         if pattern in path:
             return await call_next(request)
 
+    # A calibration's photo is loaded by an <img> too; the route checks its media
+    # token. Matched exactly: "/photo" as a pattern would open other routes.
+    if path.startswith("/api/v1/filament-calibrations/") and path.endswith("/photo"):
+        return await call_next(request)
+
     # Check if auth is enabled. Fail CLOSED on any exception during the
     # probe — GHSA-6mf4-q26m-47pv: the previous fail-open path here let
     # an attacker who could force a DB exception (e.g. file-descriptor
@@ -14055,6 +14061,7 @@ app.include_router(printers.router, prefix=app_settings.api_prefix)
 app.include_router(printer_locations.router, prefix=app_settings.api_prefix)
 app.include_router(archives.router, prefix=app_settings.api_prefix)
 app.include_router(filaments.router, prefix=app_settings.api_prefix)
+app.include_router(filament_calibration.router, prefix=app_settings.api_prefix)
 app.include_router(finance.router, prefix=app_settings.api_prefix)
 app.include_router(inventory.router, prefix=app_settings.api_prefix)
 app.include_router(labels.router, prefix=app_settings.api_prefix)
