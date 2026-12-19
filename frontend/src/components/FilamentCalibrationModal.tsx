@@ -11,10 +11,12 @@ import {
   type LoadedSpoolTray,
   type PaPatternStartRequest,
   type PresetRef,
+  type PrinterStatus,
   type UnifiedPreset,
   type UnifiedPresetsResponse,
 } from '../api/client';
 import { useAuth } from '../contexts/AuthContext';
+import { trayForSlot } from '../utils/amsHelpers';
 import { formatDateOnly } from '../utils/date';
 import {
   buildFilamentNameIndex,
@@ -34,6 +36,7 @@ import {
   type Slot,
 } from '../utils/slicePresetPicker';
 import { buildCompatibilityIndex, presetCompatibility } from '../utils/slicerPrinterMatch';
+import { externalSlotIndex } from '../utils/trayIds';
 import { Button } from './Button';
 import { Card, CardContent } from './Card';
 import { ConfirmModal } from './ConfirmModal';
@@ -95,6 +98,15 @@ const isUnfinished = (run: FilamentCalibration) => !isSaved(run) && run.status !
 const parseDecimal = (raw: string) => (raw.trim() ? Number(raw.trim().replace(',', '.')) : NaN);
 
 const formatK = (k: number) => k.toFixed(3);
+
+/** The K profile the printer uses for a slot now. */
+function slotCaliIdx(status: PrinterStatus | undefined, amsId: number, trayId: number) {
+  const tray =
+    amsId === 255
+      ? status?.vt_tray?.find((vt) => externalSlotIndex(vt.id ?? 254) === trayId)
+      : trayForSlot(status?.ams?.find((unit) => unit.id === amsId)?.tray ?? [], trayId);
+  return tray?.cali_idx;
+}
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -562,7 +574,16 @@ function ResultForm({
     queryFn: () => api.getReplaceCandidates(run.id),
     enabled: printed && canUpdate,
   });
-  const ownProfile = profilesQuery.data?.find((c) => c.filament_id === run.filament_id);
+  const statusQuery = useQuery({
+    queryKey: ['printerStatus', run.printer_id],
+    queryFn: () => api.getPrinterStatus(run.printer_id),
+    enabled: printed && canUpdate,
+  });
+  // The backend's rule: of several profiles of this filament, only the one the
+  // slot uses is updated. With none in use it adds a new one.
+  const own = profilesQuery.data?.filter((c) => c.filament_id === run.filament_id) ?? [];
+  const activeSlotId = slotCaliIdx(statusQuery.data, run.ams_id, run.tray_id);
+  const ownProfile = own.find((c) => c.slot_id === activeSlotId) ?? (own.length === 1 ? own[0] : undefined);
 
   const save = useMutation({
     mutationFn: (slotId: number | undefined) =>

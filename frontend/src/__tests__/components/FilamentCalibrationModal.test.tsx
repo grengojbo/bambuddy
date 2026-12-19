@@ -4,12 +4,15 @@
  */
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
+import { server } from '../mocks/server';
 import { render, screen, waitFor, within } from '../utils';
 import { FilamentCalibrationModal } from '../../components/FilamentCalibrationModal';
 import {
   api,
   ApiError,
   type FilamentCalibration,
+  type PrinterStatus,
   type UnifiedPreset,
   type UnifiedPresetsResponse,
 } from '../../api/client';
@@ -378,14 +381,72 @@ describe('FilamentCalibrationModal: result', () => {
     expect(await screen.findByText(/saved but not selected/)).toBeInTheDocument();
   });
 
-  it('says which profile of this filament the save will update', async () => {
+  describe('the profile the save will update', () => {
+    const own = (slot_id: number, name: string) => ({
+      slot_id,
+      name,
+      filament_id: 'PTEST1',
+      k_value: '0.018',
+      suggested: false,
+    });
+    const slotUses = (cali_idx: number | null) =>
+      vi.spyOn(api, 'getPrinterStatus').mockResolvedValue({
+        ams: [{ id: 0, tray: [{ id: 1, cali_idx: 9 }, { id: 2, cali_idx }] }],
+        vt_tray: [],
+      } as unknown as PrinterStatus);
+
+    it('is the only one of this filament', async () => {
+      runs = [run()];
+      slotUses(null);
+      vi.mocked(api.getReplaceCandidates).mockResolvedValue([...candidates, own(9, 'Acme only')]);
+      renderModal();
+      expect(await screen.findByText(/Acme only/)).toBeInTheDocument();
+    });
+
+    it('is the one the slot uses when there are several', async () => {
+      runs = [run()];
+      slotUses(10);
+      vi.mocked(api.getReplaceCandidates).mockResolvedValue([own(9, 'Acme first'), own(10, 'Acme active')]);
+      renderModal();
+      expect(await screen.findByText(/Acme active/)).toBeInTheDocument();
+      expect(screen.queryByText(/Acme first/)).not.toBeInTheDocument();
+    });
+
+    it('is none of several when the slot uses none of them', async () => {
+      runs = [run()];
+      const status = slotUses(4);
+      vi.mocked(api.getReplaceCandidates).mockResolvedValue([own(9, 'Acme first'), own(10, 'Acme second')]);
+      renderModal();
+      await screen.findByLabelText('Best K');
+      await waitFor(() => expect(api.getReplaceCandidates).toHaveBeenCalled());
+      await waitFor(() => expect(status).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(screen.queryByText(/Saving updates the K profile/)).not.toBeInTheDocument();
+    });
+  });
+
+  it('shows why the printer did not take the profile and keeps the form for a retry', async () => {
     runs = [run()];
-    vi.mocked(api.getReplaceCandidates).mockResolvedValue([
-      ...candidates,
-      { slot_id: 9, name: 'Acme PA old', filament_id: 'PTEST1', k_value: '0.018', suggested: false },
-    ]);
+    // The real client call, so the string detail is read off the response itself.
+    vi.mocked(api.saveCalibrationResult).mockRestore();
+    const detail = 'The new profile did not appear; "Old PLA" (K 0.020) could not be restored';
+    server.use(
+      http.post('/api/v1/filament-calibrations/7/result', () => HttpResponse.json({ detail }, { status: 502 })),
+    );
+    const user = userEvent.setup();
     renderModal();
-    expect(await screen.findByText(/Acme PA old/)).toBeInTheDocument();
+    const photo = new File(['x'], 'test.jpg', { type: 'image/jpeg' });
+    await user.upload(await screen.findByLabelText('Photograph the test'), photo);
+    await user.type(screen.getByLabelText('Best K'), '0.022');
+    await user.click(await saveButton());
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(detail);
+    expect(screen.getByLabelText('Best K')).toHaveValue('0.022');
+    expect(screen.getByRole('img', { name: 'Photo of the calibration test' })).toBeInTheDocument();
+    const retry = vi.spyOn(api, 'saveCalibrationResult').mockResolvedValue(run({ status: 'saved' }));
+    await user.click(await saveButton());
+    expect(retry).toHaveBeenCalledWith(7, { kValue: 0.022, photo, replaceSlotId: undefined });
+    expect(await screen.findByText('Profile saved and selected on the slot.')).toBeInTheDocument();
   });
 
   it('offers replace candidates on table full and resends with replace_slot_id', async () => {
