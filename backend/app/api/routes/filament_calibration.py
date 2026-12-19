@@ -42,6 +42,7 @@ from backend.app.services.filament_calibration import (
 from backend.app.services.filament_calibration_kprofile import KProfileTableFull, replace_candidates
 from backend.app.services.filament_calibration_photo import PHOTO_MAX_BYTES
 from backend.app.services.printer_manager import printer_manager
+from backend.app.utils.safe_path import safe_join_under
 
 router = APIRouter(prefix="/filament-calibrations", tags=["filament-calibrations"])
 
@@ -213,7 +214,7 @@ async def get_calibration_photo(
 ):
     """The photo kept with a calibration's result."""
     calibration = await _visible(db, cal_id, printer_scope)
-    path = settings.base_dir / calibration.photo_path if calibration.photo_path else None
+    path = safe_join_under(settings.base_dir, calibration.photo_path) if calibration.photo_path else None
     if path is None or not path.is_file():
         raise HTTPException(404, "This calibration has no photo")
     return FileResponse(path)

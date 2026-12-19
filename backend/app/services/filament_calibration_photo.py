@@ -9,6 +9,7 @@ from backend.app.api.routes.camera import _snapshot_response
 from backend.app.core.config import settings
 from backend.app.models.printer import Printer
 from backend.app.services.camera_light import camera_light
+from backend.app.utils.safe_path import safe_join_under
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,7 @@ def validate_photo(content_type: str, data: bytes) -> str:
 async def store_photo(cal_id: int, data: bytes, ext: str) -> str:
     """Write the photo under the data directory; returns its path relative to it."""
     relative = f"{PHOTO_DIR}/{cal_id}{ext}"
-    target = settings.base_dir / relative
+    target = safe_join_under(settings.base_dir, relative)
 
     def _write() -> None:
         target.parent.mkdir(parents=True, exist_ok=True)

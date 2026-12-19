@@ -143,6 +143,7 @@ APPLIED: frozenset[tuple[str, str]] = frozenset(
         ("cost_center_members", "user_id"),
         ("cost_centers", "owner_user_id"),
         ("file_variant_groups", "created_by_id"),
+        ("filament_calibrations", "created_by_id"),
         ("library_files", "created_by_id"),
         ("library_folders", "created_by_id"),
         ("long_lived_tokens", "user_id"),
