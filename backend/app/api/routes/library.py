@@ -5295,7 +5295,8 @@ def _canonical_printer_model(raw: str | None) -> str | None:
     cleaned = str(raw).strip()
     if cleaned.startswith("# "):
         cleaned = cleaned[2:].strip()
-    cleaned = re.sub(r"\s+0\.\d+\s+nozzle$", "", cleaned, flags=re.IGNORECASE)
+    # Single spaces first: a run of them made the pattern backtrack.
+    cleaned = re.sub(r" 0\.\d+ nozzle$", "", " ".join(cleaned.split()), flags=re.IGNORECASE)
     return normalize_printer_model(cleaned) if cleaned else None
 
 

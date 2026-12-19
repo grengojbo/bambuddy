@@ -351,3 +351,15 @@ async def test_a_refused_job_leaves_no_file_behind(env, printer_factory, tmp_pat
 def test_nozzle_is_read_from_a_bundled_presets_name(name, size):
     """The last name is user input a backtracking pattern takes minutes over."""
     assert svc._profile_nozzle(json.dumps({"name": name})) == size
+
+
+def test_a_presets_printer_is_read_from_its_name_in_linear_time():
+    """The name is user input; a long run of spaces took the pattern a minute."""
+    import time
+
+    started = time.monotonic()
+    svc._check_printer_preset(json.dumps({"name": "x" + " " * 50_000 + "y"}), "P1S", 0.4)
+    assert time.monotonic() - started < 1
+
+    with pytest.raises(HTTPException):
+        svc._check_printer_preset(json.dumps({"name": "# Bambu Lab A1 mini  0.4  nozzle"}), "P1S", 0.4)
