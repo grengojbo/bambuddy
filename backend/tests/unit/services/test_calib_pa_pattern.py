@@ -219,3 +219,14 @@ def test_pa_pattern_spec_defaults():
 def test_pa_pattern_spec_rejects_end_not_above_start():
     with pytest.raises(ValidationError):
         PAPatternSpec(start=0.02, end=0.02)
+
+
+@pytest.mark.parametrize(("bed_size", "corner"), [((256, 256), "256x256"), ((340, 320), "340x320")])
+def test_pa_pattern_bake_carries_the_target_bed(bed_size, corner):
+    """The scaffold was saved for a 180 mm bed. Slicing it for another one makes the
+    CLI re-centre the cube, but not the custom G-code: the cube then lands on the digits."""
+    out = _bake(_spec(bed_size=bed_size))
+    with zipfile.ZipFile(io.BytesIO(out)) as z:
+        area = json.loads(z.read("Metadata/project_settings.config"))["printable_area"]
+    width, depth = bed_size
+    assert area == ["0x0", f"{width}x0", corner, f"0x{depth}"]

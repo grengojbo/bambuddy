@@ -72,10 +72,11 @@ logger = logging.getLogger(__name__)
 
 PA_PATTERN = "pa_pattern"
 
-# Bed width by model, for the models that are not the usual 256 mm. The larger
-# ones are left at 256: the pattern does not need more.
-_BED_WIDTH_MM = {"A1 Mini": 180.0}
-_DEFAULT_BED_WIDTH_MM = 256.0
+# Bed (width, depth) of the single-nozzle models that are not the usual 256 mm.
+_BED_SIZE_MM = {"A1 Mini": (180.0, 180.0), "A2L": (330.0, 320.0), "H2S": (340.0, 320.0)}
+_DEFAULT_BED_SIZE_MM = (256.0, 256.0)
+# The front left corner the X1 and P1 models keep clear, (width, depth).
+_BED_EXCLUDE_MM = dict.fromkeys(("X1", "X1C", "X1E", "P1P", "P1S"), (18.0, 28.0))
 _BED_MARGIN_MM = 5.0
 
 # One write to a printer's K table at a time: each one is a delete, an add and
@@ -185,8 +186,9 @@ async def start_pa_pattern(
     nozzle = resolve_slot_nozzle(state, req.ams_id, req.tray_id, printer.model).diameter or DEFAULT_NOZZLE_DIAMETER
     nozzle_mm = float(nozzle)
 
-    bed_width = _BED_WIDTH_MM.get(normalize_model_name(printer.model) or "", _DEFAULT_BED_WIDTH_MM)
-    if pa_pattern_right_edge(req.spec, nozzle_mm) > bed_width - _BED_MARGIN_MM:
+    model = normalize_model_name(printer.model) or ""
+    bed_size = _BED_SIZE_MM.get(model, _DEFAULT_BED_SIZE_MM)
+    if pa_pattern_right_edge(req.spec, nozzle_mm) > bed_size[0] - _BED_MARGIN_MM:
         raise HTTPException(
             400, "This K range needs a pattern wider than the bed. Use a larger step or a narrower range."
         )
@@ -202,7 +204,13 @@ async def start_pa_pattern(
     model_bytes = sanitize_project_settings_sentinels(
         build_pa_pattern_3mf(
             pa_pattern_asset(),
-            {**req.spec.model_dump(), "bed_type": req.bed_type, "nozzle_diameter": nozzle_mm},
+            {
+                **req.spec.model_dump(),
+                "bed_type": req.bed_type,
+                "nozzle_diameter": nozzle_mm,
+                "bed_size": bed_size,
+                "bed_exclude": _BED_EXCLUDE_MM.get(model),
+            },
         )
     )
     process_json = apply_pa_pattern_process_overrides(process_json, nozzle_diameter=nozzle_mm)

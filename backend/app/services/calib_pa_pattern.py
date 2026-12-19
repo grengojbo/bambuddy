@@ -48,7 +48,7 @@ from backend.app.services.calib_pa_pattern_generator import (
 logger = logging.getLogger(__name__)
 
 
-def _project_settings_patch(*, nozzle_diameter: float) -> dict[str, str]:
+def _project_settings_patch(*, nozzle_diameter: float) -> dict[str, str | list[str]]:
     """Project-settings overrides from BS ``Plater::_calib_pa_pattern``
     (Plater.cpp:12543-12625). Speeds / jerk / accel pulled from the
     operator's preset are not patched here — the sidecar inherits them
@@ -86,6 +86,11 @@ def _project_settings_patch(*, nozzle_diameter: float) -> dict[str, str]:
     }
 
 
+def _corner_rect(width: float, depth: float) -> list[str]:
+    """A rectangle from the bed's origin, the way slicer presets write one."""
+    return ["0x0", f"{width:g}x0", f"{width:g}x{depth:g}", f"0x{depth:g}"]
+
+
 def pa_pattern_right_edge(spec: PAPatternSpec, nozzle_diameter: float) -> float:
     """X of the pattern's rightmost line, in mm from the bed's left edge.
 
@@ -106,6 +111,8 @@ def build_pa_pattern_3mf(asset: CalibAsset, spec_dict: dict) -> bytes:
 
     - ``bed_type``: per-job plate name, passed to writer for the
       ``curr_bed_type`` patch on ``project_settings.config``.
+    - ``bed_size``: (width, depth) in mm of the printer it is sliced for.
+    - ``bed_exclude``: (width, depth) of its front left corner that must stay clear.
     - ``target_printer_settings_id``: when bundle mode is used, name
       the project's printer identity to match the bundle.
     - ``slicer``: informational; both BS + Orca consume the same
@@ -125,7 +132,17 @@ def build_pa_pattern_3mf(asset: CalibAsset, spec_dict: dict) -> bytes:
     nozzle_diameter = float(spec_dict.pop("nozzle_diameter", 0.4)) if isinstance(spec_dict, dict) else 0.4
     layer_height = float(spec_dict.pop("layer_height", 0.2)) if isinstance(spec_dict, dict) else 0.2
     initial_layer_height = float(spec_dict.pop("initial_layer_height", 0.25)) if isinstance(spec_dict, dict) else 0.25
+    bed_size = spec_dict.pop("bed_size", None) if isinstance(spec_dict, dict) else None
+    bed_exclude = spec_dict.pop("bed_exclude", None) if isinstance(spec_dict, dict) else None
     spec = PAPatternSpec.model_validate(spec_dict)
+
+    project_patch = _project_settings_patch(nozzle_diameter=nozzle_diameter)
+    # The scaffold was saved for a plain 180 mm bed. When the target's differs, the
+    # slicer CLI moves the cube but not the custom G-code, and the cube can end up
+    # on the glyph tab.
+    if bed_size:
+        project_patch["printable_area"] = _corner_rect(*bed_size)
+        project_patch["bed_exclude_area"] = _corner_rect(*bed_exclude) if bed_exclude else []
 
     if asset.kind != "3mf":
         raise ValueError(
@@ -176,7 +193,7 @@ def build_pa_pattern_3mf(asset: CalibAsset, spec_dict: dict) -> bytes:
         geometry_kind="3mf",
         custom_gcodes=custom_gcodes,
         object_overrides=object_overrides,
-        project_settings_patch=_project_settings_patch(nozzle_diameter=nozzle_diameter),
+        project_settings_patch=project_patch,
         bed_type=bed_type,
         target_printer_settings_id=target_printer_settings_id,
         # Keep BS-shipped scale (0.278/0.278/0.047 → 5×5×0.85mm cube)

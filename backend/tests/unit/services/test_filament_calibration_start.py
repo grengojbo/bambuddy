@@ -1,6 +1,8 @@
 """Starting a PA pattern: slot checks, slicing, library, queue."""
 
+import io
 import json
+import zipfile
 from types import SimpleNamespace
 
 import pytest
@@ -242,6 +244,25 @@ async def test_start_rejects_a_range_wider_than_the_bed(env, printer_factory, st
     exc = await _rejected(env, await printer_factory(model="P1S"), spec=PAPatternSpec(step=step))
     assert exc.status_code == 400
     assert "bed" in exc.detail
+
+
+@pytest.mark.parametrize(
+    ("model", "corner", "excluded"),
+    [
+        ("P1S", "256x256", ["0x0", "18x0", "18x28", "0x28"]),
+        ("P2S", "256x256", []),
+        ("A1 Mini", "180x180", []),
+        ("H2S", "340x320", []),
+    ],
+)
+async def test_start_bakes_the_printers_own_bed(env, printer_factory, monkeypatch, model, corner, excluded):
+    """A bed other than the project's makes the slicer move the cube, but not the custom G-code."""
+    monkeypatch.setattr(svc, "_check_printer_preset", lambda *_: None)
+    await _start(env, await printer_factory(model=model))
+    with zipfile.ZipFile(io.BytesIO(env.sliced[0]["model_bytes"])) as z:
+        project = json.loads(z.read("Metadata/project_settings.config"))
+    assert project["printable_area"][2] == corner
+    assert project["bed_exclude_area"] == excluded
 
 
 async def test_start_maps_external_spool(env, printer_factory):

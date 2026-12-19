@@ -146,7 +146,7 @@ def write_calibration_3mf(
     geometry_kind: GeometryKind,
     custom_gcodes: list[CustomGcodeItem] | None = None,
     object_overrides: list[ObjectOverride] | None = None,
-    project_settings_patch: dict[str, str] | None = None,
+    project_settings_patch: dict[str, str | list[str]] | None = None,
     bed_type: str | None = None,
     build_transform_scale: tuple[float, float, float] | None = None,
     build_transform_translate: tuple[float, float, float] | None = None,
@@ -209,7 +209,7 @@ def _compose_from_stl(
     stl_bytes: bytes,
     custom_gcodes: list[CustomGcodeItem],
     object_overrides: list[ObjectOverride],
-    project_settings_patch: dict[str, str] | None,
+    project_settings_patch: dict[str, str | list[str]] | None,
     bed_type: str,
     build_transform_scale: tuple[float, float, float] | None,
     target_printer_settings_id: str | None,
@@ -306,7 +306,7 @@ def _compose_from_3mf(
     base_3mf_bytes: bytes,
     custom_gcodes: list[CustomGcodeItem],
     object_overrides: list[ObjectOverride],
-    project_settings_patch: dict[str, str] | None,
+    project_settings_patch: dict[str, str | list[str]] | None,
     bed_type: str | None,
     target_printer_settings_id: str | None,
     output_filename: str,
@@ -729,7 +729,7 @@ def _derive_printer_model_from_settings_id(printer_settings_id: str) -> str:
 
 def _patch_project_settings_for_calibration(
     upstream_json: str,
-    patch: dict[str, str] | None,
+    patch: dict[str, str | list[str]] | None,
     bed_type: str | None,
     target_printer_settings_id: str | None = None,
 ) -> bytes:
