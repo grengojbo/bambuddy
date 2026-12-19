@@ -33,6 +33,7 @@ class PAPatternStartRequest(BaseModel):
     filament_preset: PresetRef
     bed_type: str = "Textured PEI Plate"
     spec: PAPatternSpec = Field(default_factory=PAPatternSpec)
+    cost_center_id: int | None = Field(default=None, description="Required when billing is enabled.")
 
     @field_validator("bed_type")
     @classmethod

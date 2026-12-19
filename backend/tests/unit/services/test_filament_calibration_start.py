@@ -53,6 +53,7 @@ class _Env:
         self.slice_error = None
         self.saved = []
         self.queued = []
+        self.queue_error = None
         self.api_urls = []
         self.closed = 0
 
@@ -85,6 +86,8 @@ def env(db_session, monkeypatch):
         return row, False
 
     async def fake_add(data, db, current_user, printer_scope, review_required, actor):
+        if env.queue_error:
+            raise env.queue_error
         env.queued.append(
             SimpleNamespace(data=data, printer_scope=printer_scope, review_required=review_required, actor=actor)
         )
@@ -278,3 +281,37 @@ def test_an_unknown_plate_is_refused():
     """The slicer takes any name and slices it as Cool Plate (#3359)."""
     with pytest.raises(ValidationError):
         _request(1, bed_type="Kitchen Table")
+
+
+async def test_billing_without_a_cost_center_is_refused_before_slicing(env, printer_factory):
+    from backend.app.models.finance import CostCenter
+    from backend.app.models.settings import Settings
+
+    env.db.add(Settings(key="billing_enabled", value="true"))
+    center = CostCenter(name="Lab")
+    env.db.add(center)
+    await env.db.commit()
+    printer = await printer_factory(model="P1S")
+
+    assert (await _rejected(env, printer)).status_code == 400
+
+    await _start(env, printer, cost_center_id=center.id)
+    assert env.queued[0].data.cost_center_id == center.id
+
+
+async def test_a_refused_job_leaves_no_file_behind(env, printer_factory, tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    from backend.app.core.config import settings
+
+    monkeypatch.setattr(settings, "base_dir", tmp_path)
+    (tmp_path / "library").mkdir()
+    (tmp_path / "library" / "x.3mf").write_bytes(b"sliced")
+    env.queue_error = HTTPException(403, "This filament is not allowed")
+
+    with pytest.raises(HTTPException) as exc:
+        await _start(env, await printer_factory(model="P1S"))
+
+    assert exc.value.status_code == 403
+    assert (await env.db.scalars(select(LibraryFile))).all() == []
+    assert not (tmp_path / "library" / "x.3mf").exists()

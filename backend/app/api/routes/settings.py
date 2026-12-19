@@ -1462,6 +1462,7 @@ async def _build_backup_zip(output_path: Path | None) -> tuple[Path, str, list[s
             ("icons", base_dir / "icons"),
             ("projects", base_dir / "projects"),
             ("overlay-branding", base_dir / "overlay-branding"),
+            ("calibrations", base_dir / "calibrations"),
         ]
 
         captured_dirs, copy_warnings = await in_thread(_copy_backup_dirs, dirs_to_backup, temp_path)
@@ -2221,6 +2222,7 @@ async def _restore_backup_zip(file: UploadFile, db: AsyncSession):
                 ("icons", base_dir / "icons"),
                 ("projects", base_dir / "projects"),
                 ("overlay-branding", base_dir / "overlay-branding"),
+                ("calibrations", base_dir / "calibrations"),
             ]
 
             skipped_dirs = await asyncio.to_thread(_restore_data_dirs, dirs_to_restore, temp_path, captured_dirs)

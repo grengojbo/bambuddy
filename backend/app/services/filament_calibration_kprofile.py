@@ -34,7 +34,7 @@ class KProfileTableFull(Exception):
 
 
 class KProfileWriteError(Exception):
-    """The printer refused the write, or it could not be sent. The K is not on the printer."""
+    """The K is not on the printer: refused, not sent, or not in the table afterwards."""
 
 
 @dataclass(frozen=True)
@@ -84,7 +84,7 @@ async def write_and_select(
     Raises:
         ValueError: ``replace_slot_id`` is not in the printer's table.
         KProfileTableFull: the new profile did not land and nothing was replaced.
-        KProfileWriteError: the printer refused, or the command was not sent.
+        KProfileWriteError: the K is not on the printer; says what became of the replaced profile.
         KProfileReadError: the table could not be read before the write.
     """
     table = await client.get_kprofiles(nozzle_diameter)
@@ -95,13 +95,13 @@ async def write_and_select(
     else:
         old = _own_profile(table, filament_id, slot_tray(client.state, ams_id, tray_id))
 
+    flow = resolve_slot_nozzle(client.state, ams_id, tray_id).flow or "HS"
+    k_text = f"{k_value:.6f}"
     if old is not None:
         await _delete(client, old)
         # As the K-profile edit route: the printer needs a moment between the two.
         await asyncio.sleep(0.5)
 
-    flow = resolve_slot_nozzle(client.state, ams_id, tray_id).flow or "HS"
-    k_text = f"{k_value:.6f}"
     refusal = await _add(
         client,
         filament_id=filament_id,
@@ -116,16 +116,17 @@ async def write_and_select(
     # Asked whatever the answer was: some firmware says "fail" to a write it applied.
     stored, readable = await _read_back(client, nozzle_diameter, filament_id, name, k_text)
     if stored is None:
-        if refusal and old is not None:
-            message = f"Printer rejected the K-profile: {refusal}"
-            if not await _put_back(client, old):
-                message += f". The replaced profile {old.name!r} (K {old.k_value}) could not be put back"
-            raise KProfileWriteError(message)
+        if old is not None and (readable or refusal):
+            raise KProfileWriteError(
+                f"The printer did not store the K-profile ({refusal or 'no reason given'}). "
+                + await _ensure_kept(client, old)
+            )
         if old is None and readable:
             candidates = await replace_candidates(client, client.state, nozzle_diameter)
             if not candidates:
-                raise KProfileWriteError(f"Printer did not store the K-profile: {refusal or 'no reason given'}")
+                raise KProfileWriteError(f"The printer did not store the K-profile ({refusal or 'no reason given'})")
             raise KProfileTableFull(candidates)
+        # Sent, not refused, and the printer does not answer: nothing says it failed.
         return WriteOutcome(cali_idx=None, selected=False, replaced=old.name if old else None)
 
     selected = await _select(
@@ -143,10 +144,14 @@ async def write_and_select(
 
 
 def _own_profile(table: list[KProfile], filament_id: str, tray: dict | None) -> KProfile | None:
-    """The filament's profile to update; of several, the one the slot uses now."""
+    """The filament's profile to update; of several, only the one the slot uses now.
+
+    A generic filament id is shared by every brand without its own, so with
+    several and none in use there is no telling whose is whose: None, add one.
+    """
     own = [p for p in table if p.filament_id == filament_id and p.extruder_id == 0]
     active = (tray or {}).get("cali_idx")
-    return next((p for p in own if p.slot_id == active), own[0] if own else None)
+    return next((p for p in own if p.slot_id == active), own[0] if len(own) == 1 else None)
 
 
 async def _delete(client: BambuMQTTClient, profile: KProfile) -> None:
@@ -179,29 +184,39 @@ async def _add(client: BambuMQTTClient, **profile) -> str | None:
     return detail or "no reason given"
 
 
-async def _put_back(client: BambuMQTTClient, profile: KProfile) -> bool:
-    """Re-add a profile deleted for one the printer then refused. False when that failed too."""
-    logger.warning("New K-profile refused; putting %r back", profile.name)
-    refusal = await _add(
-        client,
-        filament_id=profile.filament_id,
-        name=profile.name,
-        k_value=profile.k_value,
-        nozzle_diameter=profile.nozzle_diameter,
-        nozzle_id=profile.nozzle_id,
-        setting_id=profile.setting_id,
-    )
-    if refusal:
-        logger.error("Could not put K-profile %r (K=%s) back: %s", profile.name, profile.k_value, refusal)
-    return not refusal
+async def _ensure_kept(client: BambuMQTTClient, profile: KProfile) -> str:
+    """Put a profile back that was deleted for nothing; says how that went, going by the table."""
+    nozzle, k_value = profile.nozzle_diameter, profile.k_value
+    stored, _ = await _read_back(client, nozzle, profile.filament_id, profile.name, k_value, attempts=1)
+    if stored is None:
+        logger.warning("New K-profile did not land; putting %r back", profile.name)
+        await _add(
+            client,
+            filament_id=profile.filament_id,
+            name=profile.name,
+            k_value=k_value,
+            nozzle_diameter=nozzle,
+            nozzle_id=profile.nozzle_id,
+            setting_id=profile.setting_id,
+        )
+        stored, _ = await _read_back(client, nozzle, profile.filament_id, profile.name, k_value)
+    if stored is not None:
+        return f"The profile {profile.name!r} was kept."
+    logger.error("K-profile %r (K %s) could not be put back", profile.name, k_value)
+    return f"The profile {profile.name!r} (K {k_value}) is no longer on the printer; add it again by hand."
 
 
 async def _read_back(
-    client: BambuMQTTClient, nozzle_diameter: str, filament_id: str, name: str, k_value: str
+    client: BambuMQTTClient,
+    nozzle_diameter: str,
+    filament_id: str,
+    name: str,
+    k_value: str,
+    attempts: int = _READ_BACK_ATTEMPTS,
 ) -> tuple[KProfile | None, bool]:
     """``(the stored profile or None, whether the table was readable at all)``."""
     readable = False
-    for _ in range(_READ_BACK_ATTEMPTS):
+    for _ in range(attempts):
         await asyncio.sleep(1)
         try:
             table = await client.get_kprofiles(nozzle_diameter, max_retries=1)

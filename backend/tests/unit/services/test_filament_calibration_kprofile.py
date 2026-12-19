@@ -39,9 +39,10 @@ class FakeClient:
     def __init__(self, table, capacity=20, slots=(TRAY,)):
         self.table = list(table)
         self.capacity = capacity
-        self.lose_adds = False
+        self.lost_adds = 0  # how many adds vanish without an answer
         self.refuse_adds = False
         self.refuse_deletes = False
+        self.ignore_deletes = False
         self.unreadable_after_write = False
         self.deletes = []
         self.writes = []
@@ -65,7 +66,7 @@ class FakeClient:
             self._acks[seq] = (False, "no space")
             return seq
         self._acks[seq] = (True, CALI_ACK_UNCONFIRMED)
-        if not self.lose_adds and len(self.table) < self.capacity:
+        if len(self.writes) > self.lost_adds and len(self.table) < self.capacity:
             slot_id = max((p.slot_id for p in self.table), default=-1) + 1
             self.table.append(_profile(slot_id, kwargs["filament_id"], kwargs["name"], kwargs["k_value"]))
         return seq
@@ -73,7 +74,7 @@ class FakeClient:
     def delete_kprofile(self, **kwargs):
         self.deletes.append(kwargs)
         self._acks["d"] = (not self.refuse_deletes, "busy" if self.refuse_deletes else "")
-        if not self.refuse_deletes:
+        if not self.refuse_deletes and not self.ignore_deletes:
             self.table = [p for p in self.table if p.slot_id != kwargs["cali_idx"]]
         return "d"
 
@@ -132,6 +133,14 @@ async def test_updates_the_profile_the_slot_uses_when_the_filament_has_several(d
     assert "Brand A" in [p.name for p in client.table]
 
 
+async def test_several_profiles_of_the_filament_and_none_in_use_are_all_kept(db_session):
+    """Which brand's it is, only the user knows."""
+    client = FakeClient([_profile(1, "Pabc", "Brand A"), _profile(5, "Pabc", "Brand B")])
+    assert (await _write(db_session, client)).replaced is None
+    assert client.deletes == []
+    assert len(client.table) == 3
+
+
 async def test_another_extruders_profile_is_not_updated(db_session):
     client = FakeClient([_profile(1, "Pabc", extruder_id=1)])
     assert (await _write(db_session, client)).replaced is None
@@ -183,14 +192,42 @@ async def test_unknown_replace_slot_is_rejected(db_session):
     assert client.writes == []
 
 
-async def test_not_found_after_replace_is_saved_not_selected(db_session, configure):
-    client = FakeClient([_profile(1, "Pabc")])
-    client.lose_adds = True
+async def test_an_add_lost_after_the_delete_puts_the_old_profile_back(db_session, configure):
+    """No answer, and not in the table: the K is not on the printer, so it is not saved."""
+    client = FakeClient([_profile(1, "P1", "keep me", k="0.031000")])
+    client.lost_adds = 1
 
-    outcome = await _write(db_session, client)
+    with pytest.raises(svc.KProfileWriteError, match="'keep me' was kept"):
+        await _write(db_session, client, replace_slot_id=1)
 
-    assert (outcome.cali_idx, outcome.selected) == (None, False)
+    assert [(p.name, p.filament_id, p.k_value) for p in client.table] == [("keep me", "P1", "0.031000")]
     configure.assert_not_awaited()
+
+
+async def test_a_put_back_that_did_not_land_names_the_lost_profile(db_session):
+    """An unanswered write counts as sent, not as done: only the table tells."""
+    client = FakeClient([_profile(1, "P1", "keep me", k="0.031000")])
+    client.lost_adds = 99
+
+    with pytest.raises(svc.KProfileWriteError, match=r"'keep me' \(K 0\.031000\) is no longer on the printer"):
+        await _write(db_session, client, replace_slot_id=1)
+
+
+async def test_a_delete_that_was_not_applied_keeps_one_copy(db_session):
+    client = FakeClient([_profile(i, f"P{i}") for i in range(3)], capacity=3)
+    client.ignore_deletes = True
+
+    with pytest.raises(svc.KProfileWriteError, match="'profile 1' was kept"):
+        await _write(db_session, client, replace_slot_id=1)
+
+    assert len(client.writes) == 1
+    assert len(client.table) == 3
+
+
+async def test_an_unreadable_table_after_a_replacement_is_saved_not_selected(db_session):
+    client = FakeClient([_profile(1, "Pabc", "old")])
+    client.unreadable_after_write = True
+    assert await _write(db_session, client) == svc.WriteOutcome(cali_idx=None, selected=False, replaced="old")
 
 
 async def test_a_refused_replacement_puts_the_old_profile_back(db_session):
@@ -208,7 +245,7 @@ async def test_a_profile_that_could_not_be_put_back_is_named(db_session, monkeyp
     client = FakeClient([_profile(1, "P1", "keep me", k="0.031000")])
     monkeypatch.setattr(client, "set_kprofile", lambda **_kwargs: None)
 
-    with pytest.raises(svc.KProfileWriteError, match=r"'keep me' \(K 0\.031000\)"):
+    with pytest.raises(svc.KProfileWriteError, match=r"'keep me' \(K 0\.031000\) is no longer"):
         await _write(db_session, client, replace_slot_id=1)
 
 

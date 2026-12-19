@@ -273,3 +273,18 @@ async def test_camera_fallback_is_none_when_the_camera_fails(monkeypatch):
     assert await photo_svc.camera_fallback(printer) == JPEG
     monkeypatch.setattr(photo_svc, "_snapshot_response", AsyncMock(side_effect=HTTPException(503, "busy")))
     assert await photo_svc.camera_fallback(printer) is None
+
+
+async def test_reading_the_status_does_not_undo_a_discard(test_engine, db_session, env, make_cal):
+    """The list read the row as finished while the user was discarding it."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    cal = await make_cal()
+    async with async_sessionmaker(test_engine, expire_on_commit=False)() as reader:
+        seen = await reader.get(FilamentCalibration, cal.id)
+        await reader.commit()
+        await svc.discard(db_session, cal.id)
+
+        assert [(s, q) for _, s, q in await svc.with_status(reader, [seen])] == [("discarded", "completed")]
+
+    assert await _stored_status(db_session, cal) == "discarded"

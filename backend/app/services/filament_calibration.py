@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.routes.library import (
@@ -26,6 +26,7 @@ from backend.app.core.auth import ApiKeyActor
 from backend.app.core.config import settings as app_settings
 from backend.app.core.printer_scope import PrinterScope
 from backend.app.models.filament_calibration import FilamentCalibration
+from backend.app.models.library import LibraryFile
 from backend.app.models.print_queue import PrintQueueItem
 from backend.app.models.printer import Printer
 from backend.app.models.spool_assignment import SpoolAssignment
@@ -44,6 +45,8 @@ from backend.app.services.calib_preset_overrides import (
 from backend.app.services.filament_calibration_kprofile import KProfileWriteError, write_and_select
 from backend.app.services.filament_calibration_photo import camera_fallback, store_photo, validate_photo
 from backend.app.services.filament_calibration_slot import slot_tray
+from backend.app.services.finance_budget import validate_print_budget
+from backend.app.services.library_trash import library_trash_service
 from backend.app.services.plate_thumbnail import inject_plate_thumbnails_if_missing
 from backend.app.services.preset_resolver import resolve_preset_ref
 from backend.app.services.printer_manager import printer_manager
@@ -127,8 +130,17 @@ async def with_status(
         queue_status = queue.get(calibration.queue_item_id)
         status = effective_status(calibration.status, queue_status)
         if status in ("printed", "failed") and calibration.status != status:
-            calibration.status = status
             changed = True
+            # Only over what was read: a result or a discard may have come in since.
+            recorded = await db.execute(
+                update(FilamentCalibration)
+                .where(FilamentCalibration.id == calibration.id, FilamentCalibration.status == calibration.status)
+                .values(status=status)
+                .execution_options(synchronize_session=False)
+            )
+            await db.refresh(calibration)
+            if not recorded.rowcount:
+                status = effective_status(calibration.status, queue_status)
         result.append((calibration, status, queue_status))
     if changed:
         await db.commit()
@@ -179,6 +191,8 @@ async def start_pa_pattern(
             400, "This K range needs a pattern wider than the bed. Use a larger step or a narrower range."
         )
 
+    # The queue checks this again with the sliced file's cost; what can be refused now saves the slice.
+    await validate_print_budget(db, cost_center_id=req.cost_center_id, estimated_cost=0, current_user=queue_ctx.actor)
     api_url = await _slicer_url(db, req.bed_type)
     printer_json = await resolve_preset_ref(db, user, req.printer_preset, "printer")
     process_json = await resolve_preset_ref(db, user, req.process_preset, "process")
@@ -215,21 +229,30 @@ async def start_pa_pattern(
         source_type="calibration",
         owner_id=actor_id,
     )
-    item = await add_to_queue(
-        PrintQueueItemCreate(
-            printer_id=printer.id,
-            library_file_id=library_file.id,
-            ams_mapping=[TrayLayout.from_state(state).tray_from_slot_key(req.ams_id, req.tray_id)],
-            # The printer's own flow calibration would overwrite the K this test varies.
-            flow_cali="off",
-            label="PA calibration",
-        ),
-        db,
-        user,
-        printer_scope=queue_ctx.printer_scope,
-        review_required=queue_ctx.review_required,
-        actor=queue_ctx.actor,
-    )
+    library_file_id = library_file.id
+    try:
+        item = await add_to_queue(
+            PrintQueueItemCreate(
+                printer_id=printer.id,
+                library_file_id=library_file_id,
+                ams_mapping=[TrayLayout.from_state(state).tray_from_slot_key(req.ams_id, req.tray_id)],
+                # The printer's own flow calibration would overwrite the K this test varies.
+                flow_cali="off",
+                label="PA calibration",
+                cost_center_id=req.cost_center_id,
+            ),
+            db,
+            user,
+            printer_scope=queue_ctx.printer_scope,
+            review_required=queue_ctx.review_required,
+            actor=queue_ctx.actor,
+        )
+    except HTTPException:
+        # Nobody asked for the file itself.
+        await db.rollback()
+        if (orphan := await db.get(LibraryFile, library_file_id)) is not None:
+            await library_trash_service.hard_delete_now(db, orphan)
+        raise
 
     calibration = FilamentCalibration(
         printer_id=printer.id,
@@ -256,7 +279,7 @@ async def start_pa_pattern(
                 "filament_preset": req.filament_preset.model_dump(),
             }
         ),
-        library_file_id=library_file.id,
+        library_file_id=library_file_id,
         queue_item_id=item.id,
         status="queued",
         created_by_id=actor_id,
