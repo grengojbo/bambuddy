@@ -459,7 +459,9 @@ def _profile_nozzle(printer_json: str) -> float | None:
     sizes = profile.get("nozzle_diameter")
     size = sizes[0] if isinstance(sizes, list) and sizes else sizes
     if not size:
-        match = re.search(r"(\d+(?:\.\d+)?) nozzle", f"{profile.get('name')} {profile.get('inherits')}")
+        match = re.search(
+            r"(?<![\d.])(\d{1,2}(?:\.\d{1,3})?) nozzle", f"{profile.get('name')} {profile.get('inherits')}"
+        )
         size = match.group(1) if match else None
     try:
         return float(size) if size else None

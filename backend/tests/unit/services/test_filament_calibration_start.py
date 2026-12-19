@@ -336,3 +336,18 @@ async def test_a_refused_job_leaves_no_file_behind(env, printer_factory, tmp_pat
     assert exc.value.status_code == 403
     assert (await env.db.scalars(select(LibraryFile))).all() == []
     assert not (tmp_path / "library" / "x.3mf").exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "size"),
+    [
+        ("Bambu Lab P1S 0.4 nozzle", 0.4),
+        ("Bambu Lab P1S 0.25 nozzle", 0.25),
+        ("Bambu Lab P1S 1 nozzle", 1.0),
+        ("My P1S", None),
+        ("0" * 50_000, None),
+    ],
+)
+def test_nozzle_is_read_from_a_bundled_presets_name(name, size):
+    """The last name is user input a backtracking pattern takes minutes over."""
+    assert svc._profile_nozzle(json.dumps({"name": name})) == size
