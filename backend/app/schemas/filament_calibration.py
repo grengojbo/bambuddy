@@ -40,3 +40,13 @@ class PAPatternStartRequest(BaseModel):
         if name not in BED_TYPES:
             raise ValueError(f"Unknown bed type. Expected one of: {', '.join(sorted(BED_TYPES))}")
         return name
+
+
+class ReplaceCandidate(BaseModel):
+    """A profile in the printer's K table that could make room for a new one."""
+
+    slot_id: int
+    name: str
+    filament_id: str
+    k_value: str
+    suggested: bool = Field(description="The one to offer first: its filament is in no slot right now.")
