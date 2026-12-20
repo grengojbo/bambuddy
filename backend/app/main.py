@@ -2962,7 +2962,7 @@ async def _unlink_stale_assignments(printer_id: int, ams_data: list, printing_no
             from backend.app.models.spool import Spool as _Spool
             from backend.app.models.spool_assignment import SpoolAssignment as SA
             from backend.app.services.ams_slot_presence import spool_present
-            from backend.app.services.bmcu import ams_unit_is_bmcu, bmcu_tray_blank
+            from backend.app.services.bmcu import ams_unit_is_bmcu, bmcu_tray_blank, bmcu_tray_default
             from backend.app.services.inventory_mode import spoolman_owns_assignments
 
             # Built-in assignments only. Since #2812 they survive a switch to
@@ -3093,6 +3093,17 @@ async def _unlink_stale_assignments(printer_id: int, ams_data: list, printing_no
                     cur_state = current_tray.get("state")
                     fp_color = assignment.fingerprint_color or ""
                     fp_type = assignment.fingerprint_type or ""
+
+                    # Fork: a BMCU that lost its slot memory reports a built-in
+                    # default, not another spool. Treated as not configured yet,
+                    # so the replay below sends the spool's setting again; see
+                    # services/bmcu.py.
+                    if (
+                        (cur_color.upper(), cur_type.upper()) != (fp_color.upper(), fp_type.upper())
+                        and bmcu_tray_default(assignment.tray_id, cur_color, cur_type)
+                        and ams_unit_is_bmcu(ams_data, assignment.ams_id)
+                    ):
+                        fp_type = ""
 
                     # SpoolBuddy pre-config replay: fingerprint_type empty means
                     # the slot was empty when the user pre-assigned via SpoolBuddy

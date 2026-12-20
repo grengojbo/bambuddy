@@ -50,6 +50,20 @@ def bmcu_tray_blank(tray_color: str, tray_type: str) -> bool:
     return not (tray_type or "").strip() and not (tray_color or "").strip().strip("0")
 
 
+# What a BMCU reports for slots 1-4 once it has lost its slot memory: PETG in a
+# fixed colour per slot (``data_save.filament[0][n]`` in BMCU370's BambuBus.cpp).
+_DEFAULT_SLOT_COLORS = ("FF0000FF", "00FF00FF", "0000FFFF", "888888FF")
+
+
+def bmcu_tray_default(tray_id: int, tray_color: str, tray_type: str) -> bool:
+    """A tray report that is the BMCU's built-in default for that slot."""
+    return (
+        0 <= tray_id < len(_DEFAULT_SLOT_COLORS)
+        and (tray_type or "").strip().upper() == "PETG"
+        and (tray_color or "").strip().upper() == _DEFAULT_SLOT_COLORS[tray_id]
+    )
+
+
 def ams_versions_from_modules(modules: Iterable[Any] | None) -> list[str]:
     """The ``sw_ver`` of every AMS module in a ``get_version`` module list."""
     if not isinstance(modules, list):
