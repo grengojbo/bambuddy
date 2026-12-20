@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import ssl
+import sys
 import threading
 import time
 from collections import deque
@@ -21,8 +22,11 @@ from datetime import datetime, timezone
 
 import paho.mqtt.client as mqtt
 
+from backend.app.services.bmcu import hide_bmcu_hms
 from backend.app.services.hms_actions import HMSAction, get_actions_for_error_code
 from backend.app.services.hms_errors import alert_level_from_print_error, describe_fault
+from backend.app.services.mqtt_ack import DEFAULT_ACK_TIMEOUT, AckResult, AckStatus, AckTracker
+from backend.app.services.slot_filament_weight import FilamentWeight
 from backend.app.utils.ams_drying import ACTIVE_DRY_STATUSES, DRY_COUNTDOWN_STALL_SECONDS
 from backend.app.utils.ams_humidity import ams_humidity_percent
 from backend.app.utils.paho_teardown import discard_queued_publishes, retire_paho_client
@@ -30,6 +34,7 @@ from backend.app.utils.tray_ids import (
     RACK_UNIT_IDS,
     AmsType,
     TrayLayout,
+    ams_ht_from_flat_mapping,
     ams_type_from_info,
     decode_wire_slot,
     external_tray_id,
@@ -306,6 +311,13 @@ def ams3h_drying_zone(zone_info: object) -> dict | None:
     return None
 
 
+def drying_zone_slots(ams_unit: dict) -> tuple[int, ...]:
+    """The slots of a rack AMS's drying zone, as lifted onto the unit; empty when not reported."""
+    raw = ams_unit.get("dry_zone_slots")
+    slots = {_mqtt_int(slot) for slot in raw} if isinstance(raw, list) else set()
+    return tuple(sorted(slot for slot in slots if slot is not None and slot >= 0))
+
+
 def ams3h_drying_cooling_temp(filament: str) -> int:
     """`cooling_temp` for an AMS 3H drying start: the filament's softening temperature."""
     base = (filament or "").upper().split("-")[0].split(" ")[0]
@@ -384,8 +396,10 @@ def resolve_external_spools_in_mapping(
     charged to the wrong spool. A rack AMS slot (``{ams_id: 32, slot_id: k}``)
     becomes its global tray 28+k, and on a rack printer each external input
     247-255 keeps its own id. Every other entry is left exactly as captured.
-    Without a usable ``ams_mapping2`` the input is returned unchanged.
+    Without a usable ``ams_mapping2`` the input is returned unchanged, except
+    for an AMS-HT tray given as ``ams_id * 4`` (#3947).
     """
+    ams_mapping = ams_ht_from_flat_mapping(ams_mapping)
     if not isinstance(ams_mapping, list) or not isinstance(ams_mapping2, list):
         return ams_mapping
     if len(ams_mapping2) != len(ams_mapping):
@@ -993,8 +1007,15 @@ class DryingCycleEnd:
     ``remaining_minutes`` the last one before the drop to 0. ``start_seen`` says
     whether the countdown was watched from its first minute; when it was not
     (Bambuddy started mid-cycle) the peak is only a lower bound on the length.
+    ``interrupted`` carries the existing power-loss or sent-stop decision, so
+    consumers do not mistake a nearly exhausted countdown for a completed cycle.
     ``target_temp`` / ``target_hours`` are known only for cycles Bambuddy itself
     started, because the printer never echoes them.
+
+    ``slots`` are the slots the cycle dried. None means the whole unit, as on
+    every AMS but a rack AMS: an AMS 3H dries only the two slots of its drying
+    zone (#3891). An empty tuple is a rack AMS whose drying zone was never
+    reported, so no slot is known to have been dried.
     """
 
     ams_id: int
@@ -1003,6 +1024,8 @@ class DryingCycleEnd:
     start_seen: bool
     target_temp: int | None = None
     target_hours: int | None = None
+    slots: tuple[int, ...] | None = None
+    interrupted: bool = False  # Detected power loss (#3662) or a stop sent by Bambuddy.
 
 
 @dataclass
@@ -1509,6 +1532,13 @@ class PrinterState:
     # which uses the old protocol path; field not yet found). Consumers must treat
     # None as "no opinion" — preserving today's behaviour, NOT as "disabled".
     ams_filament_backup: bool | None = None
+    # Bambu Studio's "AMS Settings": read RFID when a spool is inserted
+    # (print.ams.insert_flag), read every slot when the AMS powers on
+    # (power_on_flag), estimate the remaining filament (calibrate_remain_flag).
+    # None until the printer has reported the flag.
+    ams_insertion_read: bool | None = None
+    ams_startup_read: bool | None = None
+    ams_remain_capacity: bool | None = None
 
 
 # Stage name mapping from BambuStudio DeviceManager.cpp
@@ -1909,6 +1939,10 @@ class BambuMQTTClient:
         # different nozzle sizes can't steal each other's response (#1748).
         # Value: {"nozzle": str, "event": asyncio.Event, "profiles": list | None}.
         self._sequence_id: int = 0
+        # Commands go out from the event loop and from paho's network thread (on
+        # connect, and a slot weight once its setting is accepted), so the
+        # counter is taken under a lock: see _next_sequence_id.
+        self._sequence_lock = threading.Lock()
         self._pending_kprofile_requests: dict[str, dict] = {}
         # The printer's calibration table, one bucket per nozzle diameter.
         #
@@ -1928,19 +1962,21 @@ class BambuMQTTClient:
         # An empty answer for a nozzle the printer doesn't have empties that
         # bucket alone.
         self._kprofiles_by_nozzle: dict[str, list] = {}
-        # Acks for K-profile *writes* (extrusion_cali_set / extrusion_cali_del),
-        # keyed by the sequence_id we sent. The printer echoes it back, measured
-        # on both an X1C and an H2D (#2718). Filled by the MQTT thread, drained
-        # by await_cali_ack.
-        self._pending_cali_acks: dict[str, dict | None] = {}
+        # The printer's answers to our commands, keyed by the sequence_id we
+        # sent: K-profile writes (#2718, await_cali_ack), RFID re-reads (#3206,
+        # _send_rfid_command) and anything sent through call_with_ack. Filled
+        # by the MQTT thread, drained by the waiting coroutine.
+        self._acks = AckTracker(serial_number)
         # Objects sent in skip_objects that the printer's s_obj list has not
         # shown yet: object id -> when it was sent. And the ids of each
         # command by its sequence_id, for its answer.
         self._unconfirmed_skips: dict[int, float] = {}
         self._skip_commands: dict[str, list[int]] = {}
-        # Acks for RFID re-reads (ams_get_rfid, and the M620 R gcode_line
-        # fallback), keyed the same way. Drained by ams_refresh_tray (#3206).
-        self._pending_rfid_acks: dict[str, dict | None] = {}
+        # Slot weights waiting for the printer to accept the ams_filament_setting
+        # sent before them, keyed by that command's sequence_id: (ams_id,
+        # tray_id, weight, deadline). Filled by ams_set_filament_setting, drained
+        # by the MQTT thread when the answer comes.
+        self._weights_after_setting: dict[str, tuple[int, int, FilamentWeight, float]] = {}
 
         # Identifies the one project_file *we* dispatched, so its echo on the
         # topic can be told apart from a slicer's. One-shot: consumed by the
@@ -2019,6 +2055,11 @@ class BambuMQTTClient:
         # leaving a permanently-wrong False behind (#2732).
         self._dev_mode_from_hms: bool = False
         self._connect_time: float = 0.0  # monotonic timestamp of last _on_connect
+        # paho retries a lost connection on its own and tells nobody when an
+        # attempt fails, so a printer that never came back left no trace
+        # (#3946). Counted per outage; the first failure is logged, the count
+        # is logged when the connection comes back.
+        self._connect_failures: int = 0
 
         # Set when check_staleness() force-closes the socket to trigger reconnect.
         # Prevents _on_disconnect from redundantly broadcasting state (already done).
@@ -2294,8 +2335,39 @@ class BambuMQTTClient:
                 dropped,
             )
 
+    def network_thread_alive(self) -> bool:
+        """Is paho's network thread still running for the current client?
+
+        That thread is what reconnects after a drop. Once it has ended, nothing
+        will reconnect this client again (#3946)."""
+        client = self._client
+        thread = getattr(client, "_thread", None) if client is not None else None
+        return thread is not None and thread.is_alive()
+
+    def _on_connect_fail(self, client, userdata):
+        """paho could not reopen the connection; it retries after its backoff.
+
+        paho calls this from inside its ``except OSError`` around the attempt,
+        so the error is still the one being handled here."""
+        error = sys.exc_info()[1]
+        self._connect_failures += 1
+        # Once per outage, at INFO: a printer that is switched off fails every
+        # attempt until it is switched on again.
+        if self._connect_failures > 1:
+            return
+        logger.info(
+            "[%s] MQTT reconnect attempt failed, retrying until the printer answers: %s",
+            self.serial_number,
+            f"{type(error).__name__}: {error}" if error is not None else "no error reported",
+        )
+
     def _on_connect(self, client, userdata, flags, rc, properties=None):
         if rc == 0:
+            if self._connect_failures:
+                logger.info(
+                    "[%s] MQTT reconnected after %d failed attempt(s)", self.serial_number, self._connect_failures
+                )
+            self._connect_failures = 0
             # First, before anything here publishes on the new connection.
             self._drop_previous_connection_commands(client)
             self.state.connected = True
@@ -2432,6 +2504,9 @@ class BambuMQTTClient:
         # waits on it — every callback path must fire it.
         if self._disconnection_event:
             self._disconnection_event.set()
+
+        # Nobody waiting on a command answer will get one over this session.
+        self._acks.fail_all(AckStatus.DISCONNECTED)
 
         # If we intentionally closed the socket for stale reconnect, don't broadcast
         # another state change — check_staleness() already set connected=False and
@@ -2847,6 +2922,9 @@ class BambuMQTTClient:
         if "system" in payload:
             system_data = payload["system"]
             logger.debug("[%s] Received system data: %s", self.serial_number, system_data)
+            # System commands (ledctrl, ...) answer here rather than under print.
+            if isinstance(system_data, dict) and "result" in system_data:
+                self._acks.resolve(str(system_data.get("sequence_id", "")), system_data.get("command"), system_data)
             self._handle_system_response(system_data)
 
         # Handle info responses (firmware version info from get_version command)
@@ -3083,9 +3161,7 @@ class BambuMQTTClient:
                         print_data.get("sequence_id"),
                     )
                     logger.debug("[%s] %s full response: %s", self.serial_number, cmd, print_data)
-                    ack_seq = str(print_data.get("sequence_id", ""))
-                    if ack_seq in self._pending_cali_acks:
-                        self._pending_cali_acks[ack_seq] = print_data
+                    self._acks.resolve(str(print_data.get("sequence_id", "")), cmd, print_data)
                 elif cmd == "skip_objects":
                     self._handle_skip_objects_answer(print_data)
                 elif cmd in ("extrusion_cali_sel", "ams_filament_setting"):
@@ -3108,7 +3184,8 @@ class BambuMQTTClient:
                     # than a fault. Its response is still matched below (this
                     # runs before _handle_dev_mode_probe_response clears the
                     # seq), and user-initiated commands can't be mistaken for
-                    # it — they publish a hardcoded sequence_id of "0".
+                    # it — they publish sequence_id "0", or one of their own
+                    # when a slot weight waits for the answer.
                     result = print_data.get("result")
                     is_dev_mode_probe = (
                         self._dev_mode_probe_seq is not None
@@ -3129,21 +3206,34 @@ class BambuMQTTClient:
                             print_data.get("ams_id"),
                             print_data.get("tray_id"),
                         )
+                    if cmd == "ams_filament_setting":
+                        self._send_weight_after_setting(print_data)
+                # One per spool assignment at most, and the printer's verdict
+                # on the slot weight it was sent.
+                elif cmd == "set_filament_weight":
+                    logger.info(
+                        "[%s] set_filament_weight response: result=%s reason=%s seq=%s",
+                        self.serial_number,
+                        print_data.get("result"),
+                        print_data.get("reason", ""),
+                        print_data.get("sequence_id"),
+                    )
                 # AMS drying responses are rare (user-initiated only) and the
                 # full payload — including `result` and any `reason` code —
                 # is the only way to diagnose silent rejections like #1447.
                 # INFO level so the body lands in support bundles by default.
                 elif cmd == "ams_filament_drying":
                     logger.info("[%s] ams_filament_drying response: %s", self.serial_number, print_data)
-                # RFID re-reads are user-initiated and rare, and a refusal was
-                # invisible until #3206 (X1Plus answering FAIL / ERROR STATE).
-                # gcode_line acks are only of interest when they answer our
-                # M620 R fallback, so those are matched by sequence_id alone.
+                # The answer to a command someone is waiting on (RFID re-reads,
+                # call_with_ack). Only armed sequence_ids match, so these are
+                # user-initiated and rare, and a refusal was invisible until
+                # #3206 (X1Plus answering FAIL / ERROR STATE). The K-profile
+                # writes above are already resolved and logged.
                 ack_seq = str(print_data.get("sequence_id", ""))
                 if (
-                    cmd in ("ams_get_rfid", "gcode_line")
-                    and ack_seq in self._pending_rfid_acks
-                    and "result" in print_data
+                    "result" in print_data
+                    and cmd not in ("extrusion_cali_set", "extrusion_cali_del")
+                    and self._acks.resolve(ack_seq, cmd, print_data)
                 ):
                     logger.info(
                         "[%s] %s response: result=%s reason=%s seq=%s",
@@ -3153,7 +3243,6 @@ class BambuMQTTClient:
                         print_data.get("reason", ""),
                         ack_seq,
                     )
-                    self._pending_rfid_acks[ack_seq] = print_data
                 # Check for developer mode probe response
                 if (
                     cmd == "ams_filament_setting"
@@ -3772,9 +3861,11 @@ class BambuMQTTClient:
                 )
                 self.state.active_extruder = new_extruder
         extruder_info = extruder.get("info")
-        if not isinstance(extruder_info, list) or len(extruder_info) < 2:
+        # One entry on a single-nozzle printer: the H3C's names the unit its
+        # bare tray_now slot is on, a regular AMS or the AMS 3H (#3906).
+        if not isinstance(extruder_info, list) or not extruder_info:
             return False
-        # Parse H2D snow field (slot now) for accurate tray_now disambiguation
+        # Parse the snow field (slot now) for accurate tray_now disambiguation
         # snow encodes AMS ID in high byte: ams_id = snow >> 8, slot = snow & 0xFF
         snow_read: set[int] = set()
         for ext_info in extruder_info:
@@ -3797,6 +3888,23 @@ class BambuMQTTClient:
                     )
                 self.state.h2d_extruder_snow[ext_id] = global_tray
         return self.state.active_extruder in snow_read
+
+    def _rack_printer_ams_tray(self, layout: TrayLayout, raw_slot: int) -> int | None:
+        """The regular AMS / AMS-HT tray a rack printer's bare ``tray_now`` slot names, else None (#3906).
+
+        An AMS plugged into one of the AMS 3H's inputs reports its slot as the
+        same bare 0-3 as the rack's own slots. The active nozzle's snow names
+        the unit. As on the H2D, a snow from an earlier frame counts only while
+        it agrees with the slot. None leaves the slot on the rack.
+        """
+        snow_tray = self.state.h2d_extruder_snow.get(self.state.active_extruder)
+        # Not a rack slot (28+) or an input: those the rack mapping places.
+        if snow_tray is None or not (0 <= snow_tray <= 15 or is_ams_ht_id(snow_tray)):
+            return None
+        snow_slot = layout.slot_key(snow_tray)[1]
+        if snow_slot != raw_slot and not self._snow_in_frame:
+            return None
+        return snow_tray
 
     def _parse_extruder_slots(self, data: dict) -> None:
         """Read which AMS slot each extruder is fed from — ``device.extruder.info``.
@@ -3946,6 +4054,11 @@ class BambuMQTTClient:
                 self._note_rack_ams(rack_layout)
                 if rack_layout.rack_units and not self._is_dual_nozzle:
                     rack_tray = rack_layout.raw_slot_to_global(parsed_tray_now)
+                    # An AMS plugged into a rack input reports the same bare
+                    # slot: the nozzle's snow names the unit (#3906).
+                    fed_tray = self._rack_printer_ams_tray(rack_layout, parsed_tray_now)
+                    if fed_tray is not None:
+                        rack_tray = fed_tray
                     # 255 (nothing on the toolhead, also mid-swap) and any
                     # external input id are kept as reported.
                     self.state.tray_now = rack_tray if rack_tray is not None else parsed_tray_now
@@ -4396,6 +4509,7 @@ class BambuMQTTClient:
                 log_label=self.serial_number,
                 annotate_exists=True,
             )
+            self._update_ams_user_settings(ams_data)
 
         self.state.raw_data["ams"] = merged_ams
 
@@ -4581,6 +4695,8 @@ class BambuMQTTClient:
             self._previous_dry_times[ams_id] = current
             cut_off = self._dry_end_was_cut_off(ams_id, previous, current)
             if current > 0:
+                if seen_before and previous == 0:
+                    self._drying_stops_sent.discard(ams_id)
                 cycle = self._dry_cycles.get(ams_id)
                 if cycle is None or previous == 0:
                     cycle = {
@@ -4593,6 +4709,10 @@ class BambuMQTTClient:
                     self._dry_cycles[ams_id] = cycle
                 elif current > int(cycle["peak"]):
                     cycle["peak"] = current
+                # The slots this cycle dries, on a rack AMS: its drying zone's,
+                # from the first push that reports them (#3891).
+                if not cycle.get("slots"):
+                    cycle["slots"] = drying_zone_slots(ams_unit)
             # Stall detection: stamp value CHANGES only — a live countdown
             # decrements once a minute, so repeats of the same value within
             # the minute must not refresh the stamp, and a frame without a
@@ -4606,6 +4726,7 @@ class BambuMQTTClient:
                 and now_mono - self._dry_time_changed_at[ams_id] > DRY_COUNTDOWN_STALL_SECONDS
             )
             if previous > 0 and current == 0:
+                stopped = ams_id in self._drying_stops_sent
                 if cut_off:
                     # Not a finished cycle: nothing may act on it as one, as
                     # the drying auto-off did by switching the plug off again
@@ -4626,7 +4747,15 @@ class BambuMQTTClient:
                         self.on_drying_complete(ams_id)
                 cycle = self._dry_cycles.pop(ams_id, None) or {"peak": previous, "start_seen": False, "target": None}
                 if self.on_drying_cycle_end:
-                    self.on_drying_cycle_end(self._drying_cycle_end(ams_id, previous, cycle))
+                    self.on_drying_cycle_end(
+                        self._drying_cycle_end(
+                            ams_id,
+                            previous,
+                            cycle,
+                            self._drying_cycle_slots(ams_id, ams_unit, cycle),
+                            interrupted=cut_off or stopped,
+                        )
+                    )
 
         # Create a hash of relevant AMS data to detect changes.
         # Hash the MERGED state, not the raw incoming ams_list: a removal signalled
@@ -4678,8 +4807,32 @@ class BambuMQTTClient:
         if self._pending_assignments:
             self._check_assignment_verifications()
 
+    def _drying_cycle_slots(self, ams_id: int, ams_unit: dict, cycle: dict[str, object]) -> tuple[int, ...] | None:
+        """The slots a finished cycle dried: None for a whole-unit AMS (#3891).
+
+        A rack AMS dries only its drying zone. Its slots are the ones seen while
+        the cycle ran, else the ones reported at its end; with neither, the
+        empty tuple says that no slot is known to have been dried.
+        """
+        kind = ams_type_from_info(ams_unit.get("info")) or dict(self.tray_layout.units).get(
+            ams_id, unit_ams_type(ams_id)
+        )
+        if not is_rack_ams(kind):
+            return None
+        seen = cycle.get("slots")
+        if isinstance(seen, tuple) and seen:
+            return seen
+        return drying_zone_slots(ams_unit)
+
     @staticmethod
-    def _drying_cycle_end(ams_id: int, remaining: int, cycle: dict[str, object]) -> DryingCycleEnd:
+    def _drying_cycle_end(
+        ams_id: int,
+        remaining: int,
+        cycle: dict[str, object],
+        slots: tuple[int, ...] | None = None,
+        *,
+        interrupted: bool = False,
+    ) -> DryingCycleEnd:
         """Build the cycle-end report from the record kept while it ran."""
         target = cycle.get("target")
         target_temp: int | None = None
@@ -4697,6 +4850,8 @@ class BambuMQTTClient:
             start_seen=bool(cycle.get("start_seen")),
             target_temp=target_temp,
             target_hours=target_hours,
+            slots=slots,
+            interrupted=interrupted,
         )
 
     def _note_drying_out_of_sight(self, *, power_cut: bool = False, disconnected: bool = False) -> None:
@@ -5916,6 +6071,9 @@ class BambuMQTTClient:
                         # action table still has some short-form entries, so that
                         # lookup falls back to it.
                         full_code = f"{attr:08X}{code:08X}"
+                        # Fork: BMCU firmware mismatch; see services/bmcu.py.
+                        if hide_bmcu_hms(full_code, [v.get("sw_ver", "") for v in self._ams_version_cache.values()]):
+                            continue
                         if full_code == HMS_MQTT_VERIFY_FAILED:
                             verify_failed = True
                         actions = get_actions_for_error_code(self.serial_number[:3], full_code)
@@ -6670,6 +6828,12 @@ class BambuMQTTClient:
             message = {"pushing": {"command": "pushall"}}
             self._client.publish(self.topic_publish, json.dumps(message), qos=1)
 
+    def _next_sequence_id(self) -> str:
+        """A sequence_id no other command from this client has had, as the printer echoes it."""
+        with self._sequence_lock:
+            self._sequence_id += 1
+            return str(self._sequence_id)
+
     def _probe_developer_mode(self):
         """Probe developer mode by sending an ams_filament_setting for the external slot.
 
@@ -6687,8 +6851,7 @@ class BambuMQTTClient:
             return
         self._dev_mode_probed = True
         self._dev_mode_probe_time = time.monotonic()
-        self._sequence_id += 1
-        seq = str(self._sequence_id)
+        seq = self._next_sequence_id()
         self._dev_mode_probe_seq = seq
 
         # Build probe command: re-send current external slot config (no-op on success)
@@ -6806,10 +6969,10 @@ class BambuMQTTClient:
     def _request_version(self):
         """Request firmware version info from printer."""
         if self._client:
-            self._sequence_id += 1
+            seq_id = self._next_sequence_id()
             message = {
                 "info": {
-                    "sequence_id": str(self._sequence_id),
+                    "sequence_id": seq_id,
                     "command": "get_version",
                 }
             }
@@ -6841,13 +7004,13 @@ class BambuMQTTClient:
         so we send a dummy request on connect to 'prime' the system.
         """
         if self._client:
-            self._sequence_id += 1
+            seq_id = self._next_sequence_id()
             command = {
                 "print": {
                     "command": "extrusion_cali_get",
                     "filament_id": "",
                     "nozzle_diameter": "0.4",
-                    "sequence_id": str(self._sequence_id),
+                    "sequence_id": seq_id,
                 }
             }
             logger.debug("[%s] Sending K-profile priming request", self.serial_number)
@@ -6881,6 +7044,7 @@ class BambuMQTTClient:
         self._client.on_disconnect = self._on_disconnect
         self._client.on_subscribe = self._on_subscribe
         self._client.on_message = self._on_message
+        self._client.on_connect_fail = self._on_connect_fail
 
         # TLS setup - Bambu uses self-signed certs
         ssl_context = ssl.create_default_context()
@@ -7003,7 +7167,11 @@ class BambuMQTTClient:
             # model name for the brief window after connect before push data
             # arrives. _is_dual_nozzle only ever flips False→True, so it's safe
             # as the primary signal.
-            from backend.app.utils.printer_models import is_dual_nozzle_model, is_nozzle_rack_model
+            from backend.app.utils.printer_models import (
+                is_dual_nozzle_model,
+                is_nozzle_rack_model,
+                supports_nozzle_offset_cali,
+            )
 
             is_dual_nozzle = self._is_dual_nozzle or is_dual_nozzle_model(self.model)
             # The scheduler's filament check (#3522) reads the feed with the
@@ -7208,10 +7376,13 @@ class BambuMQTTClient:
                     # 0 = never, 1 = force, 2 = auto (skip if recent). #1721 saw
                     # stage 39 ("Nozzle offset calibration") still queued on 2 —
                     # again the auto contract, not a failure to suppress.
-                    # BambuStudio exposes the toggle only for dual-nozzle
-                    # (H2D/H2D Pro/H2C/X2D); single-nozzle prints resolve to 0 so
-                    # firmware never runs a calibration the head doesn't support.
-                    "nozzle_offset_cali": nozzle_cali_int if is_dual_nozzle else 0,
+                    # BambuStudio exposes the toggle for the two-nozzle printers
+                    # and the H3C / P3C (rack hotends, #3886); other printers
+                    # get 0 so firmware never runs a calibration the head
+                    # doesn't support.
+                    "nozzle_offset_cali": (
+                        nozzle_cali_int if is_dual_nozzle or supports_nozzle_offset_cali(self.model) else 0
+                    ),
                     "subtask_name": filename.replace(".3mf", "").replace(".gcode", ""),
                     "profile_id": "0",
                     "project_id": submission_id,
@@ -7353,7 +7524,7 @@ class BambuMQTTClient:
         if module_name == "auto_recovery_step_loss":
             return self._set_print_option("auto_recovery", enabled)
 
-        self._sequence_id += 1
+        seq_id = self._next_sequence_id()
 
         # Build the xcam control command (exact OrcaSlicer format)
         # Key findings from OrcaSlicer source:
@@ -7364,7 +7535,7 @@ class BambuMQTTClient:
         command = {
             "xcam": {
                 "command": "xcam_control_set",
-                "sequence_id": str(self._sequence_id),
+                "sequence_id": seq_id,
                 "module_name": module_name,
                 "control": enabled,
                 "enable": enabled,  # old protocol compatibility
@@ -7447,17 +7618,18 @@ class BambuMQTTClient:
         if not self._client or not self.state.connected:
             return False
 
-        self._sequence_id += 1
+        seq_id = self._next_sequence_id()
 
         command = {
             "print": {
                 "command": "print_option",
-                "sequence_id": str(self._sequence_id),
+                "sequence_id": seq_id,
                 option_name: enabled,
             }
         }
 
         command_json = json.dumps(command)
+        self._acks.note_publish(command["print"]["sequence_id"], "print_option")
         self._client.publish(self.topic_publish, command_json, qos=1)
         logger.debug("[%s] Set print option: %s=%s", self.serial_number, option_name, enabled)
 
@@ -7471,6 +7643,70 @@ class BambuMQTTClient:
         elif option_name == "auto_switch_filament":
             self.state.ams_filament_backup = enabled
 
+        return True
+
+    # Push field -> PrinterState attribute for the AMS Settings flags.
+    _AMS_USER_SETTING_FLAGS = (
+        ("insert_flag", "ams_insertion_read"),
+        ("power_on_flag", "ams_startup_read"),
+        ("calibrate_remain_flag", "ams_remain_capacity"),
+    )
+
+    def _update_ams_user_settings(self, ams_data: dict) -> None:
+        """Read the AMS Settings flags from a print.ams push.
+
+        Skipped for a few seconds after we sent ams_user_setting, so a push
+        already in flight does not flip the toggles back before the printer
+        has applied the change (the xcam hold pattern).
+        """
+        held_since = self._xcam_hold_start.get("ams_user_setting")
+        if held_since is not None and time.time() - held_since < self._xcam_hold_time:
+            return
+        for field_name, attr in self._AMS_USER_SETTING_FLAGS:
+            value = ams_data.get(field_name)
+            if isinstance(value, bool):
+                setattr(self.state, attr, value)
+
+    def set_ams_user_setting(self, insertion_read: bool, startup_read: bool, remain_capacity: bool) -> bool:
+        """Set Bambu Studio's three AMS Settings toggles in one command.
+
+        The firmware takes all three together. ``ams_id: -1`` applies them to
+        every AMS on the printer, as Bambu Studio does.
+
+        Returns:
+            True if the command was sent, False if not connected
+        """
+        if not self._client or not self.state.connected:
+            logger.warning("[%s] Cannot set AMS settings: not connected", self.serial_number)
+            return False
+
+        command = {
+            "print": {
+                "command": "ams_user_setting",
+                "sequence_id": self._next_sequence_id(),
+                "ams_id": -1,
+                "tray_read_option": bool(insertion_read),
+                "startup_read_option": bool(startup_read),
+                "calibrate_remain_flag": bool(remain_capacity),
+            }
+        }
+        self._acks.note_publish(command["print"]["sequence_id"], "ams_user_setting")
+        self._client.publish(self.topic_publish, json.dumps(command), qos=1)
+        logger.info(
+            "[%s] ams_user_setting: insertion=%s startup=%s remain=%s",
+            self.serial_number,
+            insertion_read,
+            startup_read,
+            remain_capacity,
+        )
+
+        self._xcam_hold_start["ams_user_setting"] = time.time()
+        self.state.ams_insertion_read = bool(insertion_read)
+        self.state.ams_startup_read = bool(startup_read)
+        # P1S and A1 mini never report calibrate_remain_flag; keep it unknown
+        # there so the UI does not start showing a toggle with a guessed value.
+        if self.state.ams_remain_capacity is not None:
+            self.state.ams_remain_capacity = bool(remain_capacity)
         return True
 
     def set_ams_filament_backup(self, enabled: bool) -> bool:
@@ -7528,12 +7764,12 @@ class BambuMQTTClient:
             logger.warning("[%s] No calibration options selected", self.serial_number)
             return False
 
-        self._sequence_id += 1
+        seq_id = self._next_sequence_id()
 
         command = {
             "print": {
                 "command": "calibration",
-                "sequence_id": str(self._sequence_id),
+                "sequence_id": seq_id,
                 "option": option,
             }
         }
@@ -7648,7 +7884,7 @@ class BambuMQTTClient:
         """
         if not self._client:
             return False
-        self._sequence_id += 1
+        seq_id = self._next_sequence_id()
         # A2L AMS-Lite: normalised id 6 -> physical 16 on the wire (the Lite does
         # not actually support drying, but keep the translation consistent). The
         # _drying_targets dict below stays keyed by the normalised id so the
@@ -7657,7 +7893,7 @@ class BambuMQTTClient:
         ams3h = self._rack_ams_type(ams_id) == AmsType.ZMULTI_A
         command = {
             "print": {
-                "sequence_id": str(self._sequence_id),
+                "sequence_id": seq_id,
                 "command": "ams_filament_drying",
                 "ams_id": wire_ams_id,
                 "temp": temp,
@@ -7904,8 +8140,7 @@ class BambuMQTTClient:
             # Register this attempt under its own sequence_id so a concurrent
             # request for a different nozzle size can't consume its response
             # (#1748) — the pending map is keyed by exactly the id we send.
-            self._sequence_id += 1
-            seq_id = str(self._sequence_id)
+            seq_id = self._next_sequence_id()
             request: dict = {"nozzle": nozzle_diameter, "event": asyncio.Event(), "profiles": None}
             self._pending_kprofile_requests[seq_id] = request
 
@@ -7953,11 +8188,11 @@ class BambuMQTTClient:
         well under a second — measured at 70-150ms — which is comfortably
         before an async caller gets back to awaiting.
         """
-        self._pending_cali_acks[seq_id] = None
+        self._acks.arm(seq_id, command["print"]["command"])
         try:
             self._client.publish(self.topic_publish, json.dumps(command), qos=1)
         except Exception:
-            self._pending_cali_acks.pop(seq_id, None)
+            self._acks.discard(seq_id)
             raise
         return True
 
@@ -7969,25 +8204,12 @@ class BambuMQTTClient:
         detail string, because "no answer" is not evidence of rejection and
         older firmware may not answer at all. Callers that need certainty read
         the calibration table back.
-
-        Polled rather than event-driven on purpose: the ack is filled in by the
-        MQTT callback thread, and polling a dict costs one lookup every 50ms
-        for at most a few hundred milliseconds, against the cross-thread
-        event plumbing it would otherwise take.
         """
-        deadline = time.monotonic() + timeout
-        try:
-            while time.monotonic() < deadline:
-                ack = self._pending_cali_acks.get(seq_id)
-                if ack is not None:
-                    result = str(ack.get("result", "")).lower()
-                    reason = str(ack.get("reason", "") or "")
-                    if result == "fail":
-                        return (False, reason or "printer reported failure")
-                    return (True, reason)
-                await asyncio.sleep(0.05)
-        finally:
-            self._pending_cali_acks.pop(seq_id, None)
+        ack = await self._acks.wait(seq_id, timeout)
+        if ack.refused:
+            return (False, ack.reason)
+        if ack.status == AckStatus.ACCEPTED:
+            return (True, ack.reason)
         logger.warning("[%s] No ack for K-profile write seq=%s within %.1fs", self.serial_number, seq_id, timeout)
         return (True, CALI_ACK_UNCONFIRMED)
 
@@ -8029,8 +8251,7 @@ class BambuMQTTClient:
             logger.warning("[%s] Cannot set K-profile: not connected", self.serial_number)
             return None
 
-        self._sequence_id += 1
-        seq_id = str(self._sequence_id)
+        seq_id = self._next_sequence_id()
 
         # Build the filament entry - printer uses cali_idx for profile identification
         # For new profiles (slot_id=0), use cali_idx=-1 to tell printer to create new slot
@@ -8108,8 +8329,7 @@ class BambuMQTTClient:
 
         import random
 
-        self._sequence_id += 1
-        seq_id = str(self._sequence_id)
+        seq_id = self._next_sequence_id()
 
         filament_entries = []
         for p in profiles:
@@ -8190,8 +8410,7 @@ class BambuMQTTClient:
             logger.warning("[%s] Cannot delete K-profile: not connected", self.serial_number)
             return None
 
-        self._sequence_id += 1
-        seq_id = str(self._sequence_id)
+        seq_id = self._next_sequence_id()
 
         # Dual-nozzle K-profile delete uses the extruder_id/nozzle_id format;
         # single-nozzle printers (X1C/P1/A1/P2S/H2S) need the setting_id form.
@@ -8355,14 +8574,14 @@ class BambuMQTTClient:
             logger.warning("[%s] Invalid object IDs: %s", self.serial_number, e)
             return False
 
-        self._sequence_id += 1
-        command = {"print": {"sequence_id": str(self._sequence_id), "command": "skip_objects", "obj_list": obj_list}}
+        seq_id = self._next_sequence_id()
+        command = {"print": {"sequence_id": seq_id, "command": "skip_objects", "obj_list": obj_list}}
         self._client.publish(self.topic_publish, json.dumps(command), qos=1)
         logger.info("[%s] Sent skip_objects command: %s", self.serial_number, obj_list)
         sent_at = time.monotonic()
         for oid in obj_list:
             self._unconfirmed_skips.setdefault(oid, sent_at)
-        self._skip_commands[str(self._sequence_id)] = obj_list
+        self._skip_commands[seq_id] = obj_list
 
         # Track skipped objects in state
         for oid in obj_list:
@@ -8370,6 +8589,25 @@ class BambuMQTTClient:
                 self.state.skipped_objects.append(oid)
 
         return True
+
+    async def call_with_ack(
+        self,
+        send: Callable[..., object],
+        *args: object,
+        timeout: float = DEFAULT_ACK_TIMEOUT,
+        **kwargs: object,
+    ) -> AckResult:
+        """Run a command method of this client and wait for the printer's answer.
+
+        ``send`` is one of the existing methods that return True once the
+        command is published (``set_bed_temperature``, ``set_ams_filament_backup``,
+        ...). Commands published through ``send_gcode`` and ``_set_print_option``
+        are armed before they go out, so the result is the printer's own
+        verdict: ``refused`` with its reason, ``accepted``, or ``timeout`` when
+        it did not answer (older firmware does not answer everything, so that
+        is not a refusal). See AckTracker.call.
+        """
+        return await self._acks.call(send, *args, timeout=timeout, **kwargs)
 
     def send_gcode(self, gcode: str) -> bool:
         """Send G-code command(s) to the printer.
@@ -8386,8 +8624,9 @@ class BambuMQTTClient:
             logger.warning("[%s] Cannot send G-code: not connected", self.serial_number)
             return False
 
-        self._sequence_id += 1
-        command = {"print": {"command": "gcode_line", "param": gcode, "sequence_id": str(self._sequence_id)}}
+        seq_id = self._next_sequence_id()
+        command = {"print": {"command": "gcode_line", "param": gcode, "sequence_id": seq_id}}
+        self._acks.note_publish(seq_id, "gcode_line")
         # Use QoS 1 for reliable delivery (at least once)
         self._client.publish(self.topic_publish, json.dumps(command), qos=1)
         logger.debug("[%s] Sent G-code: %s...", self.serial_number, gcode[:50])
@@ -8475,7 +8714,10 @@ class BambuMQTTClient:
             logger.warning("[%s] Invalid speed mode: %s", self.serial_number, mode)
             return False
 
-        command = {"print": {"command": "print_speed", "param": str(mode), "sequence_id": "0"}}
+        # A real sequence_id, not "0", so the printer's answer can be matched
+        # to this command (call_with_ack).
+        command = {"print": {"command": "print_speed", "param": str(mode), "sequence_id": self._next_sequence_id()}}
+        self._acks.note_publish(command["print"]["sequence_id"], "print_speed")
         self._client.publish(self.topic_publish, json.dumps(command), qos=1)
         logger.info("[%s] Set print speed mode to %s", self.serial_number, mode)
         return True
@@ -8517,11 +8759,9 @@ class BambuMQTTClient:
             logger.warning("[%s] Cannot set airduct mode: not connected", self.serial_number)
             return False
 
-        self._sequence_id += 1
+        seq_id = self._next_sequence_id()
         mode_id = 0 if mode == "cooling" else 1
-        command = {
-            "print": {"command": "set_airduct", "modeId": mode_id, "sequence_id": str(self._sequence_id), "submode": -1}
-        }
+        command = {"print": {"command": "set_airduct", "modeId": mode_id, "sequence_id": seq_id, "submode": -1}}
         # Use QoS 1 for reliable delivery
         self._client.publish(self.topic_publish, json.dumps(command), qos=1)
         # Taken as the mode from now on, and over reports for a few seconds
@@ -8530,9 +8770,7 @@ class BambuMQTTClient:
         self.state.airduct_mode = mode_id
         self._airduct_mode_sent = mode_id
         self._airduct_mode_sent_at = time.time()
-        logger.info(
-            "[%s] Set airduct mode to %s (modeId=%s, seq=%s)", self.serial_number, mode, mode_id, self._sequence_id
-        )
+        logger.info("[%s] Set airduct mode to %s (modeId=%s, seq=%s)", self.serial_number, mode, mode_id, seq_id)
         return True
 
     def set_chamber_light(self, on: bool) -> bool:
@@ -8551,7 +8789,7 @@ class BambuMQTTClient:
         mode = "on" if on else "off"
         # Control both chamber lights (some printers like H2D have two)
         for led_node in ["chamber_light", "chamber_light2"]:
-            self._sequence_id += 1
+            seq_id = self._next_sequence_id()
             command = {
                 "system": {
                     "command": "ledctrl",
@@ -8561,11 +8799,16 @@ class BambuMQTTClient:
                     "led_off_time": 500,
                     "loop_times": 0,
                     "interval_time": 0,
-                    "sequence_id": str(self._sequence_id),
+                    "sequence_id": seq_id,
                 }
             }
+            # Only the first light is watched: a printer without a second one
+            # may refuse or ignore chamber_light2, which says nothing about
+            # whether its light switched.
+            if led_node == "chamber_light":
+                self._acks.note_publish(command["system"]["sequence_id"], "ledctrl")
             self._client.publish(self.topic_publish, json.dumps(command), qos=1)
-        logger.info("[%s] Set chamber lights %s (seq=%s)", self.serial_number, "on" if on else "off", self._sequence_id)
+        logger.info("[%s] Set chamber lights %s (seq=%s)", self.serial_number, "on" if on else "off", seq_id)
         return True
 
     def select_extruder(self, extruder: int) -> bool:
@@ -8589,10 +8832,8 @@ class BambuMQTTClient:
         # Command format captured from OrcaSlicer:
         # {"print": {"command": "select_extruder", "extruder_index": 0, "sequence_id": "..."}}
         # extruder_index: 0 = RIGHT, 1 = LEFT
-        self._sequence_id += 1
-        command = {
-            "print": {"command": "select_extruder", "extruder_index": extruder, "sequence_id": str(self._sequence_id)}
-        }
+        seq_id = self._next_sequence_id()
+        command = {"print": {"command": "select_extruder", "extruder_index": extruder, "sequence_id": seq_id}}
         self._client.publish(self.topic_publish, json.dumps(command), qos=1)
         logger.info(
             "[%s] Sent select_extruder command: extruder_index=%s (0=right, 1=left)", self.serial_number, extruder
@@ -8651,11 +8892,11 @@ class BambuMQTTClient:
             return False
         ams_id, slot, tray = rack
         on_head = self._rack_tray(self.state.tray_now)
-        self._sequence_id += 1
+        seq_id = self._next_sequence_id()
         command = {
             "print": {
                 "command": "ams_change_filament",
-                "sequence_id": str(self._sequence_id),
+                "sequence_id": seq_id,
                 "ams_id": ams_id,
                 "target": ams_id if load else 255,
                 "slot_id": slot if load else 255 - slot,
@@ -8734,7 +8975,7 @@ class BambuMQTTClient:
         #   - Ext-R on dual-nozzle H2D (tray_id=255): captured shape from
         #     BambuStudio uses slot_id=0 (extruder index, 0=right), and
         #     curr_temp/tar_temp = the actual right-nozzle temp.  See #891.
-        self._sequence_id += 1
+        seq_id = self._next_sequence_id()
         wire_target = tray_id
         if tray_id == 255:
             ams_id = 255
@@ -8759,7 +9000,7 @@ class BambuMQTTClient:
         command = {
             "print": {
                 "command": "ams_change_filament",
-                "sequence_id": str(self._sequence_id),
+                "sequence_id": seq_id,
                 "ams_id": ams_id,
                 "slot_id": slot_id,
                 "target": wire_target,
@@ -8872,11 +9113,11 @@ class BambuMQTTClient:
         if nozzle_temp < 180:
             nozzle_temp = 210  # Default to PLA temp if nozzle is cold
 
-        self._sequence_id += 1
+        seq_id = self._next_sequence_id()
         command = {
             "print": {
                 "command": "ams_change_filament",
-                "sequence_id": str(self._sequence_id),
+                "sequence_id": seq_id,
                 "ams_id": ams_id,
                 "slot_id": 255,  # 255 = unload marker
                 "target": 255,  # 255 = unload destination
@@ -8935,11 +9176,11 @@ class BambuMQTTClient:
         if not slots:
             logger.info("[%s] Unload all: no rack AMS slot is loaded", self.serial_number)
             return 0
-        self._sequence_id += 1
+        seq_id = self._next_sequence_id()
         command = {
             "print": {
                 "command": "multi_slot_ams_change_filament",
-                "sequence_id": str(self._sequence_id),
+                "sequence_id": seq_id,
                 "is_load": False,
                 "request_array": [{"ams_id": ams_id, "slot_id": 255 - slot, "soft_temp": 0} for ams_id, slot in slots],
                 "soft_temp": 0,
@@ -9067,26 +9308,48 @@ class BambuMQTTClient:
         at all.
         """
         timeout = self._rfid_ack_timeout
-        self._sequence_id += 1
-        seq_id = str(self._sequence_id)
+        seq_id = self._next_sequence_id()
         command = {"print": {**print_command, "sequence_id": seq_id}}
-        self._pending_rfid_acks[seq_id] = None
+        self._acks.arm(seq_id, print_command["command"])
         try:
             self._client.publish(self.topic_publish, json.dumps(command), qos=1)
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                ack = self._pending_rfid_acks.get(seq_id)
-                if ack is not None:
-                    if str(ack.get("result", "")).lower() == "fail":
-                        return str(ack.get("reason", "") or "") or "printer reported failure"
-                    return None
-                await asyncio.sleep(0.05)
-        finally:
-            self._pending_rfid_acks.pop(seq_id, None)
-        logger.info(
-            "[%s] No answer to %s seq=%s within %.1fs", self.serial_number, print_command["command"], seq_id, timeout
-        )
-        return None
+        except Exception:
+            self._acks.discard(seq_id)
+            raise
+        ack = await self._acks.wait(seq_id, timeout)
+        return ack.reason if ack.refused else None
+
+    def _filament_setting_wire_ids(self, ams_id: int, tray_id: int) -> tuple[int, int, int]:
+        """The ``(ams_id, tray_id, slot_id)`` an ams_filament_setting names a slot by."""
+        # External-spool convention verified against a BambuStudio→X1C packet capture
+        # (issue #1279, May 2026): for `ams_filament_setting` Studio sends the
+        # *global* tray index in `tray_id`, not a local position within the virtual
+        # unit. The printer's response echoes `tray_id: 0` (slot position), which
+        # is what the original code was matching — but the request and response
+        # use different semantics for that field. Sending `tray_id: 0` is what
+        # the P1S in #1279 rejected with `result: "fail"`.
+        if ams_id == 255:
+            vt_tray = self.state.raw_data.get("vt_tray", []) if self.state.raw_data else []
+            if len(vt_tray) > 1:
+                # Dual external slots (H2D): each ext slot is its own virtual AMS unit
+                # (254=ext-L / slot 0, 255=ext-R / slot 1). The dual case is NOT
+                # covered by the X1C capture — left at `mqtt_tray_id = 0` until a
+                # captured Studio→H2D exchange confirms the correct value.
+                return external_tray_id(tray_id), 0, 0
+            # Single external slot (X1C, P1S, A1): global tray_id=254.
+            return 255, 254, 0
+        if (_a2l := a2l_lite_wire_ids(ams_id, tray_id)) is not None:
+            # A2L AMS-Lite: physical unit 16, local 0-3 slot (matches the
+            # firmware's own ams_mapping2 {ams_id:16, slot_id:0-3}).
+            mqtt_ams_id, slot_id, _ = _a2l
+            return mqtt_ams_id, slot_id, slot_id
+        if self._rack_ams_type(ams_id) is not None:
+            # AMS 3H: unit 32 with its slot 0-8 in tray_id and slot_id (verified).
+            return ams_id, tray_id, tray_id
+        if ams_id <= 3:
+            return ams_id, tray_id, tray_id
+        # AMS-HT: single tray per unit
+        return ams_id, tray_id, 0
 
     def ams_set_filament_setting(
         self,
@@ -9101,6 +9364,7 @@ class BambuMQTTClient:
         setting_id: str = "",
         tray_colors: list[str] | None = None,
         tray_ctype: int | None = None,
+        then_weight: FilamentWeight | None = None,
     ) -> bool:
         """Set AMS tray filament settings (type, color, temperature).
 
@@ -9118,6 +9382,9 @@ class BambuMQTTClient:
             setting_id: Full setting ID with version (e.g., "GFSL05_07") - optional
             tray_colors: The spool's colours for ``cols``; defaults to tray_color
             tray_ctype: ``ctype`` for several colours (0 gradient, 1 multi-colour)
+            then_weight: The spool's weight, sent with ams_set_filament_weight once
+                the printer accepts this setting - optional, and dropped where the
+                printer doesn't take it
 
         Returns:
             True if command was sent, False otherwise
@@ -9126,46 +9393,23 @@ class BambuMQTTClient:
             logger.warning("[%s] Cannot set AMS filament setting: not connected", self.serial_number)
             return False
 
-        # Calculate mqtt IDs based on AMS type.
-        # External-spool convention verified against a BambuStudio→X1C packet capture
-        # (issue #1279, May 2026): for `ams_filament_setting` Studio sends the
-        # *global* tray index in `tray_id`, not a local position within the virtual
-        # unit. The printer's response echoes `tray_id: 0` (slot position), which
-        # is what the original code was matching — but the request and response
-        # use different semantics for that field. Sending `tray_id: 0` is what
-        # the P1S in #1279 rejected with `result: "fail"`.
-        if ams_id == 255:
-            vt_tray = self.state.raw_data.get("vt_tray", []) if self.state.raw_data else []
-            if len(vt_tray) > 1:
-                # Dual external slots (H2D): each ext slot is its own virtual AMS unit
-                # (254=ext-L / slot 0, 255=ext-R / slot 1). The dual case is NOT
-                # covered by the X1C capture — left at `mqtt_tray_id = 0` until a
-                # captured Studio→H2D exchange confirms the correct value.
-                mqtt_ams_id = external_tray_id(tray_id)
-                mqtt_tray_id = 0
-            else:
-                # Single external slot (X1C, P1S, A1): global tray_id=254.
-                mqtt_ams_id = 255
-                mqtt_tray_id = 254
-            slot_id = 0
-        elif (_a2l := a2l_lite_wire_ids(ams_id, tray_id)) is not None:
-            # A2L AMS-Lite: physical unit 16, local 0-3 slot (matches the
-            # firmware's own ams_mapping2 {ams_id:16, slot_id:0-3}).
-            mqtt_ams_id, slot_id, _ = _a2l
-            mqtt_tray_id = slot_id
-        elif self._rack_ams_type(ams_id) is not None:
-            # AMS 3H: unit 32 with its slot 0-8 in tray_id and slot_id (verified).
-            mqtt_ams_id = ams_id
-            mqtt_tray_id = slot_id = tray_id
-        elif ams_id <= 3:
-            mqtt_ams_id = ams_id
-            mqtt_tray_id = tray_id
-            slot_id = tray_id
-        else:
-            # AMS-HT: single tray per unit
-            mqtt_ams_id = ams_id
-            mqtt_tray_id = tray_id
-            slot_id = 0
+        mqtt_ams_id, mqtt_tray_id, slot_id = self._filament_setting_wire_ids(ams_id, tray_id)
+
+        sequence_id = "0"
+        if then_weight is not None and self._takes_filament_weight(ams_id, then_weight):
+            # Bambu Studio sends the weight only once the printer has accepted
+            # the setting (CtrlSetFilamentWeightAfter). The answer is matched
+            # by its sequence_id, so this command gets one of its own.
+            sequence_id = self._next_sequence_id()
+            now = time.monotonic()
+            for seq in [s for s, pending in list(self._weights_after_setting.items()) if pending[3] <= now]:
+                self._weights_after_setting.pop(seq, None)
+            self._weights_after_setting[sequence_id] = (
+                ams_id,
+                tray_id,
+                then_weight,
+                now + self._weight_after_setting_timeout,
+            )
 
         command = {
             "print": {
@@ -9181,7 +9425,7 @@ class BambuMQTTClient:
                 "tray_color": wire_tray_color(tray_color),
                 "nozzle_temp_min": nozzle_temp_min,
                 "nozzle_temp_max": nozzle_temp_max,
-                "sequence_id": "0",
+                "sequence_id": sequence_id,
             }
         }
 
@@ -9207,6 +9451,104 @@ class BambuMQTTClient:
         self._last_ams_cmd_time = time.monotonic()
         return True
 
+    # How long a slot weight waits for the printer to accept the setting before
+    # it. The same 10 s after which an unanswered setting counts against the
+    # session (#887).
+    _weight_after_setting_timeout: float = 10.0
+
+    def _takes_filament_weight(self, ams_id: int, weight: FilamentWeight) -> bool:
+        """Whether this printer takes ``weight`` for a slot of unit ``ams_id``.
+
+        Only on the models whose Bambu Studio profile declares
+        ``support_filament_remain_edit``, and ``..._rfid`` as well for a Bambu
+        Lab spool. Not for the external spool, whose addressing for this
+        command has not been captured.
+        """
+        from backend.app.utils.printer_models import (
+            supports_filament_remain_edit,
+            supports_filament_remain_edit_rfid,
+        )
+
+        if ams_id == 255 or not weight.is_valid():
+            return False
+        if weight.rfid:
+            return supports_filament_remain_edit_rfid(self.model)
+        return supports_filament_remain_edit(self.model)
+
+    def ams_set_filament_weight(self, ams_id: int, tray_id: int, weight: FilamentWeight) -> bool:
+        """Set an AMS slot's total and remaining filament weight, in grams.
+
+        Bambu Studio's ``set_filament_weight`` (DevFilaSystem::CtrlSetFilamentWeight).
+        The printer reports it back as the tray's ``remain`` percentage. Studio
+        sends it once the printer has accepted the slot's filament setting;
+        ``then_weight`` on ams_set_filament_setting does the same.
+
+        Returns:
+            True if the command was sent, False when not connected or the
+            printer doesn't take this weight for this slot
+        """
+        if not self._client or not self.state.connected:
+            logger.warning("[%s] Cannot set filament weight: not connected", self.serial_number)
+            return False
+        if not self._takes_filament_weight(ams_id, weight):
+            logger.debug(
+                "[%s] Not setting filament weight %s on AMS %s tray %s: not taken here (model %s)",
+                self.serial_number,
+                weight,
+                ams_id,
+                tray_id,
+                self.model,
+            )
+            return False
+
+        mqtt_ams_id, _, slot_id = self._filament_setting_wire_ids(ams_id, tray_id)
+        seq_id = self._next_sequence_id()
+        command = {
+            "print": {
+                "command": "set_filament_weight",
+                "sequence_id": seq_id,
+                "ams_id": mqtt_ams_id,
+                "slot_id": slot_id,
+                "total": weight.total,
+                "remain": weight.remain,
+                "src_id": 1,
+            }
+        }
+        logger.info(
+            "[%s] Publishing set_filament_weight: AMS %s, tray %s, %d of %d g",
+            self.serial_number,
+            ams_id,
+            tray_id,
+            weight.remain,
+            weight.total,
+        )
+        self._client.publish(self.topic_publish, json.dumps(command), qos=1)
+        return True
+
+    def _send_weight_after_setting(self, answer: dict) -> None:
+        """Send the slot weight that waited for this ams_filament_setting answer.
+
+        Only after an explicit ``success`` in time, as Bambu Studio: a refusal,
+        an answer without a result or a late one drops it.
+        """
+        pending = self._weights_after_setting.pop(str(answer.get("sequence_id", "")), None)
+        if pending is None:
+            return
+        ams_id, tray_id, weight, deadline = pending
+        result = answer.get("result")
+        late = time.monotonic() > deadline
+        if late or not isinstance(result, str) or result.lower() != "success":
+            logger.info(
+                "[%s] Dropping the filament weight for AMS %s tray %s: ams_filament_setting answered result=%s%s",
+                self.serial_number,
+                ams_id,
+                tray_id,
+                result,
+                " (late)" if late else "",
+            )
+            return
+        self.ams_set_filament_weight(ams_id, tray_id, weight)
+
     def reset_ams_slot(self, ams_id: int, tray_id: int) -> bool:
         """Reset an AMS slot to empty/unconfigured state.
 
@@ -9221,36 +9563,8 @@ class BambuMQTTClient:
             logger.warning("[%s] Cannot reset AMS slot: not connected", self.serial_number)
             return False
 
-        # Calculate mqtt IDs based on AMS type — same convention as
-        # ams_set_filament_setting above. See its comment for the #1279 capture rationale.
-        if ams_id == 255:
-            vt_tray = self.state.raw_data.get("vt_tray", []) if self.state.raw_data else []
-            if len(vt_tray) > 1:
-                # Dual external slots (H2D): each ext slot is its own virtual AMS unit
-                mqtt_ams_id = external_tray_id(tray_id)
-                mqtt_tray_id = 0
-            else:
-                # Single external slot (X1C, P1S, A1): global tray_id=254.
-                mqtt_ams_id = 255
-                mqtt_tray_id = 254
-            slot_id = 0
-        elif (_a2l := a2l_lite_wire_ids(ams_id, tray_id)) is not None:
-            # A2L AMS-Lite: physical unit 16, local 0-3 slot (matches ams_mapping2).
-            mqtt_ams_id, slot_id, _ = _a2l
-            mqtt_tray_id = slot_id
-        elif self._rack_ams_type(ams_id) is not None:
-            # AMS 3H: unit 32 with its slot 0-8 (see ams_set_filament_setting).
-            mqtt_ams_id = ams_id
-            mqtt_tray_id = slot_id = tray_id
-        elif ams_id <= 3:
-            mqtt_ams_id = ams_id
-            mqtt_tray_id = tray_id
-            slot_id = tray_id
-        else:
-            # AMS-HT: single tray per unit
-            mqtt_ams_id = ams_id
-            mqtt_tray_id = tray_id
-            slot_id = 0
+        # Same convention as ams_set_filament_setting (#1279).
+        mqtt_ams_id, mqtt_tray_id, slot_id = self._filament_setting_wire_ids(ams_id, tray_id)
 
         command = {
             "print": {
@@ -9400,7 +9714,7 @@ class BambuMQTTClient:
         # Was reusing the previous command's id — harmless while nothing
         # correlated on it, but the printer echoes sequence_id back and the
         # K-profile write path now matches acks by it (#2718).
-        self._sequence_id += 1
+        seq_id = self._next_sequence_id()
 
         nozzle_id = f"HS00-{nozzle_diameter}"
 
@@ -9433,7 +9747,7 @@ class BambuMQTTClient:
                 "command": "extrusion_cali_set",
                 "filaments": [filament_entry],
                 "nozzle_diameter": nozzle_diameter,
-                "sequence_id": str(self._sequence_id),
+                "sequence_id": seq_id,
             }
         }
 

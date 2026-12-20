@@ -3,6 +3,7 @@ import logging
 import re
 import secrets
 import zipfile
+from dataclasses import asdict
 from pathlib import Path
 
 import httpx
@@ -28,14 +29,20 @@ from backend.app.core.printer_scope import PrinterScope, location_grantees
 from backend.app.core.tasks import spawn_background_task
 from backend.app.core.websocket import ws_manager
 from backend.app.models.ams_label import AmsLabel
+from backend.app.models.external_slot import ExternalSlotSetting as ExternalSlotSettingRow
 from backend.app.models.printer import Printer
 from backend.app.models.slot_preset import SlotPresetMapping
 from backend.app.models.user import User
 from backend.app.schemas.printer import (
+    EXTERNAL_TRAY_IDS,
     AmsLabelBody,
     AMSTray,
     AMSUnit,
     DiagnosticRequest,
+    DryingPlanResponse,
+    DryingPlanTray,
+    ExternalSlotSetting,
+    ExternalSlotSettingBody,
     ExtruderSlotResponse,
     FilaSwitchResponse,
     HmsActionBody,
@@ -73,8 +80,10 @@ from backend.app.services.bambu_ftp import (
     get_storage_info_async,
     list_files_result_async,
 )
+from backend.app.services.drying_plan import blank_slot_trays, load_material_table, plan_drying
 from backend.app.services.hms_actions import HMSAction
 from backend.app.services.inventory_stock import inventory_stock
+from backend.app.services.mqtt_ack import AckResult, AckStatus
 from backend.app.services.panda_breath import panda_breath_service
 from backend.app.services.pause_eta import next_pause
 from backend.app.services.plate_changer import clear_count_unknown
@@ -1005,6 +1014,9 @@ async def _printer_status(db: AsyncSession, printer: Printer) -> PrinterStatus:
         firmware_version=state.firmware_version,
         developer_mode=state.developer_mode if state else None,
         ams_filament_backup=state.ams_filament_backup if state else None,
+        ams_insertion_read=state.ams_insertion_read if state else None,
+        ams_startup_read=state.ams_startup_read if state else None,
+        ams_remain_capacity=state.ams_remain_capacity if state else None,
         awaiting_plate_clear=printer_manager.is_awaiting_plate_clear(printer_id),
         queue_preheat=_queue_preheat_status(printer_id),
         supports_drying=supports_drying(printer.model, state.firmware_version),
@@ -1913,7 +1925,12 @@ async def get_printer_file_plates(
 
     import defusedxml.ElementTree as ET
 
-    from backend.app.utils.threemf_tools import extract_build_volume_from_3mf
+    from backend.app.utils.mixed_filaments import extract_mixed_filaments_from_3mf
+    from backend.app.utils.threemf_tools import (
+        extract_build_volume_from_3mf,
+        read_model_settings,
+        slice_filament_is_used,
+    )
 
     printer = await _load_printer_or_404(printer_id)
 
@@ -1992,8 +2009,7 @@ async def get_printer_file_plates(
             plate_names = {}
             if "Metadata/model_settings.config" in namelist:
                 try:
-                    model_content = zf.read("Metadata/model_settings.config").decode()
-                    model_root = ET.fromstring(model_content)
+                    model_root = read_model_settings(zf)
                     for plate_elem in model_root.findall(".//plate"):
                         plater_id = None
                         plater_name = None
@@ -2054,7 +2070,7 @@ async def get_printer_file_plates(
                         except (ValueError, TypeError):
                             used_grams = 0
 
-                        if used_grams > 0 and filament_id:
+                        if slice_filament_is_used(filament_elem, used_grams) and filament_id:
                             plate_info["filaments"].append(
                                 {
                                     "slot_id": int(filament_id),
@@ -2132,6 +2148,7 @@ async def get_printer_file_plates(
                         "print_time_seconds": meta.get("prediction"),
                         "filament_used_grams": meta.get("weight"),
                         "filaments": meta.get("filaments", []),
+                        "mixed_filaments": extract_mixed_filaments_from_3mf(zf, plate_id=idx),
                     }
                 )
 
@@ -2524,6 +2541,56 @@ async def stop_drying(
     return {"status": "drying_stopped", "ams_id": ams_id}
 
 
+@router.get("/{printer_id}/ams/{ams_id}/drying-plan", response_model=DryingPlanResponse)
+async def get_drying_plan(
+    printer_id: int,
+    ams_id: int,
+    printing: bool | None = None,
+    _=RequirePrinterPermissionIfAuthEnabled(Permission.PRINTERS_READ),
+    db: AsyncSession = Depends(get_db, scope="function"),
+):
+    """What this AMS dryer should dry at, with each tray's setting and the spool that limits it (#3892).
+
+    The same plan auto-drying starts cycles from, so the popover and the
+    scheduler cannot disagree. ``printing`` picks the values for drying while
+    printing; left out, it follows whether the printer is printing now.
+    """
+    result = await db.execute(select(Printer).where(Printer.id == printer_id))
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(404, "Printer not found")
+    state = printer_manager.get_status(printer_id)
+    unit = drying_preflight.find_ams_unit(state, ams_id)
+    # No status at all (never connected) has no unit either.
+    if state is None or unit is None:
+        raise HTTPException(404, "AMS unit not found")
+    if printing is None:
+        printing = printer_manager.is_print_active(printer_id)
+    plan = plan_drying(
+        unit,
+        await load_material_table(db),
+        printing=printing,
+        # The external inputs: a rack AMS slot's spool may be fed through its bypass inlet.
+        assigned=await blank_slot_trays(db, printer_id, unit, state.raw_data.get("vt_tray")),
+    )
+    if plan is None:
+        raise HTTPException(400, "This AMS unit cannot dry")
+    return DryingPlanResponse(
+        printer_id=printer_id,
+        ams_id=plan.ams_id,
+        dryer=plan.dryer,
+        printing=plan.printing,
+        dryer_slots=list(plan.dryer_slots) if plan.dryer_slots is not None else None,
+        temp=plan.temp,
+        hours=plan.hours,
+        filament=plan.filament,
+        inlet_safe_temp=plan.inlet_safe_temp,
+        pull_out_slots=list(plan.pull_out_slots),
+        limiting_slots=list(plan.limiting_slots),
+        longest_slots=list(plan.longest_slots),
+        trays=[DryingPlanTray(**asdict(tray)) for tray in plan.trays],
+    )
+
+
 # ============================================
 # Print Options (AI Detection) Endpoints
 # ============================================
@@ -2596,6 +2663,22 @@ async def set_print_option(
     }
 
 
+def _printer_verdict(ack: AckResult, not_sent_detail: str) -> bool:
+    """Raise for a command the printer refused or never got.
+
+    Returns whether the printer confirmed it. False means it went out but no
+    answer came back in time — not an error, because older firmware does not
+    answer every command.
+    """
+    if ack.status == AckStatus.NOT_SENT:
+        raise HTTPException(500, not_sent_detail)
+    if ack.refused:
+        raise HTTPException(502, f"Printer refused the command: {ack.reason}")
+    if ack.status == AckStatus.DISCONNECTED:
+        raise HTTPException(503, "Printer disconnected before answering the command")
+    return ack.confirmed
+
+
 @router.post("/{printer_id}/ams-backup")
 async def set_ams_backup(
     printer_id: int,
@@ -2613,11 +2696,45 @@ async def set_ams_backup(
     if not client or not client.state.connected:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_ams_filament_backup(enabled)
-    if not success:
-        raise HTTPException(500, "Failed to send command to printer")
+    ack = await client.call_with_ack(client.set_ams_filament_backup, enabled)
+    confirmed = _printer_verdict(ack, "Failed to send command to printer")
 
-    return {"success": True, "ams_filament_backup": enabled}
+    return {"success": True, "ams_filament_backup": enabled, "confirmed": confirmed}
+
+
+@router.post("/{printer_id}/ams-settings")
+async def set_ams_settings(
+    printer_id: int,
+    insertion_read: bool = Query(..., description="Read the RFID tag when a spool is inserted"),
+    startup_read: bool = Query(..., description="Read every slot when the AMS powers on"),
+    remain_capacity: bool = Query(..., description="Estimate the remaining filament on each spool"),
+    _=RequirePrinterPermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
+    db: AsyncSession = Depends(get_db, scope="function"),
+):
+    """Set Bambu Studio's "AMS Settings" toggles.
+
+    The firmware takes the three together (``ams_user_setting``), so all three
+    are required: send the current value for the ones not being changed.
+    """
+    result = await db.execute(select(Printer).where(Printer.id == printer_id))
+    printer = result.scalar_one_or_none()
+    if not printer:
+        raise HTTPException(404, "Printer not found")
+
+    client = printer_manager.get_client(printer_id)
+    if not client or not client.state.connected:
+        raise HTTPException(400, "Printer not connected")
+
+    ack = await client.call_with_ack(client.set_ams_user_setting, insertion_read, startup_read, remain_capacity)
+    confirmed = _printer_verdict(ack, "Failed to send command to printer")
+
+    return {
+        "success": True,
+        "ams_insertion_read": insertion_read,
+        "ams_startup_read": startup_read,
+        "ams_remain_capacity": remain_capacity,
+        "confirmed": confirmed,
+    }
 
 
 @router.get("/{printer_id}/inventory-remain")
@@ -3788,6 +3905,66 @@ async def delete_ams_label(
     return {"success": True}
 
 
+@router.get("/{printer_id}/external-slots", response_model=dict[int, ExternalSlotSetting])
+async def get_external_slots(
+    printer_id: int,
+    _=RequirePrinterPermissionIfAuthEnabled(Permission.PRINTERS_READ),
+    db: AsyncSession = Depends(get_db, scope="function"),
+):
+    """Names and links of *printer_id*'s external spool inputs, keyed by global tray id (#3874).
+
+    Only inputs that have one are listed; the others keep their default label.
+    """
+    return await _external_slots(db, printer_id)
+
+
+async def _external_slots(db: AsyncSession, printer_id: int) -> dict[int, ExternalSlotSetting]:
+    """*printer_id*'s external slot settings; see ``get_external_slots``."""
+    result = await db.execute(select(ExternalSlotSettingRow).where(ExternalSlotSettingRow.printer_id == printer_id))
+    return {
+        row.tray_id: ExternalSlotSetting(name=row.name, link=row.link)
+        for row in result.scalars().all()
+        if row.name or row.link
+    }
+
+
+@router.put("/{printer_id}/external-slots/{tray_id}", response_model=ExternalSlotSetting)
+async def save_external_slot(
+    printer_id: int,
+    tray_id: int,
+    body: ExternalSlotSettingBody,
+    _=RequirePrinterPermissionIfAuthEnabled(Permission.PRINTERS_UPDATE),
+    db: AsyncSession = Depends(get_db, scope="function"),
+):
+    """Set the display name and link of one external spool input (#3874).
+
+    *tray_id* is the input's global tray id (254/255, or 247-255 on a rack
+    printer). An empty name and link clear it back to the default label.
+    """
+    if tray_id not in EXTERNAL_TRAY_IDS:
+        raise HTTPException(422, f"Not an external slot: {tray_id}")
+    result = await db.execute(select(Printer.id).where(Printer.id == printer_id))
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(404, "Printer not found")
+
+    result = await db.execute(
+        select(ExternalSlotSettingRow).where(
+            ExternalSlotSettingRow.printer_id == printer_id, ExternalSlotSettingRow.tray_id == tray_id
+        )
+    )
+    existing = result.scalar_one_or_none()
+    if not body.name and not body.link:
+        if existing:
+            await db.delete(existing)
+    elif existing:
+        existing.name = body.name
+        existing.link = body.link
+    else:
+        db.add(ExternalSlotSettingRow(printer_id=printer_id, tray_id=tray_id, name=body.name, link=body.link))
+    await db.commit()
+    return ExternalSlotSetting(name=body.name, link=body.link)
+
+
 # =============================================================================
 # Print Control Endpoints
 # =============================================================================
@@ -3992,11 +4169,10 @@ async def set_nozzle_temperature(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_nozzle_temperature(target, nozzle)
-    if not success:
-        raise HTTPException(500, "Failed to set nozzle temperature")
+    ack = await client.call_with_ack(client.set_nozzle_temperature, target, nozzle)
+    confirmed = _printer_verdict(ack, "Failed to set nozzle temperature")
 
-    return {"success": True, "message": f"Nozzle temperature set to {target}°C"}
+    return {"success": True, "message": f"Nozzle temperature set to {target}°C", "confirmed": confirmed}
 
 
 @router.post("/{printer_id}/temperature/bed")
@@ -4016,11 +4192,10 @@ async def set_bed_temperature(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_bed_temperature(target)
-    if not success:
-        raise HTTPException(500, "Failed to set bed temperature")
+    ack = await client.call_with_ack(client.set_bed_temperature, target)
+    confirmed = _printer_verdict(ack, "Failed to set bed temperature")
 
-    return {"success": True, "message": f"Bed temperature set to {target}°C"}
+    return {"success": True, "message": f"Bed temperature set to {target}°C", "confirmed": confirmed}
 
 
 @router.post("/{printer_id}/temperature/chamber")
@@ -4054,11 +4229,10 @@ async def set_chamber_temperature(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_chamber_temperature(target)
-    if not success:
-        raise HTTPException(500, "Failed to set chamber temperature")
+    ack = await client.call_with_ack(client.set_chamber_temperature, target)
+    confirmed = _printer_verdict(ack, "Failed to set chamber temperature")
 
-    return {"success": True, "message": f"Chamber temperature set to {target}°C"}
+    return {"success": True, "message": f"Chamber temperature set to {target}°C", "confirmed": confirmed}
 
 
 @router.post("/{printer_id}/panda-breath")
@@ -4366,6 +4540,24 @@ async def xy_jog(
     return {"success": True, "message": f"XY jog X{x:+.1f} Y{y:+.1f} mm sent"}
 
 
+# Below this the extruder grinds solid filament instead of pushing melt. The
+# firmware has its own cold-extrusion limit, but whether it refuses a gcode_line
+# jog, and says so, is not something to bet the extruder gear on.
+MIN_EXTRUDE_TEMP_C = 170
+
+
+def _active_nozzle_temp(state) -> float | None:
+    """Current temperature of the nozzle an extruder jog would move.
+
+    On a dual-nozzle printer ``nozzle_2`` is the right nozzle (extruder 0) and
+    ``nozzle`` the left; a single-nozzle printer only reports ``nozzle``.
+    """
+    temps = state.temperatures or {}
+    key = "nozzle_2" if "nozzle_2" in temps and state.active_extruder == 0 else "nozzle"
+    value = temps.get(key)
+    return float(value) if isinstance(value, (int, float)) else None
+
+
 @router.post("/{printer_id}/extruder-jog")
 async def extruder_jog(
     printer_id: int,
@@ -4377,9 +4569,10 @@ async def extruder_jog(
 ):
     """Extrude or retract filament by a relative distance.
 
-    No client-side cold-extrude guard: Bambu firmware refuses extrusion
-    below its min-extrude temperature, so a cold call is rejected at the
-    printer, not silently damaging the extruder gear.
+    Refused with a 409 while a print is active (a stray G1 E would ruin it)
+    and while the active nozzle is below MIN_EXTRUDE_TEMP_C or its
+    temperature is unknown. A refusal from the printer itself is passed on
+    as a 502 with its reason rather than reported as sent.
     """
     if distance == 0 or abs(distance) > 100:
         raise HTTPException(400, "Extruder movement must be non-zero and ≤ 100 mm")
@@ -4392,11 +4585,21 @@ async def extruder_jog(
     client = printer_manager.get_client(printer_id)
     if not client:
         raise HTTPException(400, "Printer not connected")
+    if client.state.state in printer_manager.ACTIVE_PRINT_STATES:
+        raise HTTPException(409, "The printer is printing; move the filament once it is idle")
+    nozzle_temp = _active_nozzle_temp(client.state)
+    if nozzle_temp is None:
+        raise HTTPException(409, "The nozzle temperature is unknown; wait for the printer to report it")
+    if nozzle_temp < MIN_EXTRUDE_TEMP_C:
+        raise HTTPException(
+            409,
+            f"The nozzle is at {nozzle_temp:.0f}°C; heat it to at least {MIN_EXTRUDE_TEMP_C}°C to move filament",
+        )
 
-    if not client.send_gcode("\n".join(["M83", f"G1 E{distance:.2f} F300", "M82"])):
-        raise HTTPException(500, "Failed to send extruder jog command")
+    ack = await client.call_with_ack(client.send_gcode, "\n".join(["M83", f"G1 E{distance:.2f} F300", "M82"]))
+    confirmed = _printer_verdict(ack, "Failed to send extruder jog command")
 
-    return {"success": True, "message": f"Extruder jog {distance:+.1f} mm sent"}
+    return {"success": True, "message": f"Extruder jog {distance:+.1f} mm sent", "confirmed": confirmed}
 
 
 @router.post("/{printer_id}/home-axes")
@@ -4441,6 +4644,35 @@ async def home_axes(
         raise HTTPException(500, "Failed to send home command")
 
     return {"success": True, "message": "Full auto-home sequence sent"}
+
+
+@router.post("/{printer_id}/disable-steppers")
+async def disable_steppers(
+    printer_id: int,
+    _=RequirePrinterPermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
+    db: AsyncSession = Depends(get_db, scope="function"),
+):
+    """Release the stepper motors (`M84`) so the toolhead can be moved by hand.
+
+    Bambu Studio has no MQTT command for this either and sends the g-code.
+    The axes lose their position; auto-home before the next precise move.
+    Refused while a print is active: releasing the motors mid-print ruins it.
+    """
+    result = await db.execute(select(Printer).where(Printer.id == printer_id))
+    printer = result.scalar_one_or_none()
+    if not printer:
+        raise HTTPException(404, "Printer not found")
+
+    client = printer_manager.get_client(printer_id)
+    if not client or not client.state.connected:
+        raise HTTPException(400, "Printer not connected")
+    if client.state.state in printer_manager.ACTIVE_PRINT_STATES:
+        raise HTTPException(409, "The printer is printing; release the motors once it is idle")
+
+    ack = await client.call_with_ack(client.send_gcode, "M84")
+    confirmed = _printer_verdict(ack, "Failed to send the release-motors command")
+
+    return {"success": True, "message": "Motors released", "confirmed": confirmed}
 
 
 @router.post("/{printer_id}/hms/clear")

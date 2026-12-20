@@ -328,7 +328,8 @@ const columnCells: Record<string, (ctx: CellCtx) => ReactNode> = {
   ),
   location: ({ spool, assignmentMap, t }) => {
     const assignment = assignmentMap[spool.id];
-    if (!assignment) return <span className="text-sm text-bambu-gray">-</span>;
+    // Not loaded in a printer: fall back to where the spool is stored.
+    if (!assignment) return <span className="text-sm text-bambu-gray">{spool.storage_location?.trim() || '-'}</span>;
     const printerLabel = assignment.printer_name || t('inventory.printerN', { id: assignment.printer_id });
     const slotLabel = formatAssignmentSlotLabel(assignment);
     return (
@@ -577,7 +578,7 @@ const columnSortValues: Record<
   slicer_filament: (s) => (s.slicer_filament_name || s.slicer_filament || '').toLowerCase(),
   location: (s, am) => {
     const a = am[s.id];
-    if (!a) return '';
+    if (!a) return (s.storage_location || '').trim().toLowerCase();
     const label = a.ams_label ? ` (${a.ams_label})` : '';
     return `${a.printer_name || ''} ${formatAssignmentSlotLabel(a)}${label}`;
   },

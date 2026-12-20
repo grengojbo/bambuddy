@@ -670,7 +670,9 @@ async def init_db():
         color_catalog,
         connected_app,
         external_link,
+        external_slot,
         filament,
+        filament_low_notified,
         filament_profile_default,
         filament_sku_settings,
         finance,
@@ -683,6 +685,7 @@ async def init_db():
         location,
         location_ha_sensor,
         long_lived_token,
+        macro,
         maintenance,
         notification,
         notification_live_activity,
@@ -2988,6 +2991,11 @@ async def _run_migrations(conn):
     # not silently lose it. Nullable TEXT, no Postgres / SQLite divergence.
     await _safe_execute(conn, "ALTER TABLE print_queue ADD COLUMN nozzle_rack_choice TEXT")
     await _safe_execute(conn, "ALTER TABLE print_queue_variants ADD COLUMN nozzle_rack_choice TEXT")
+
+    # Migration: the event macros a print dialog ticked for a queue item
+    # (JSON array of macros.id). NULL on every existing row: macros are
+    # opt-in per print, and nobody chose any for those jobs.
+    await _safe_execute(conn, "ALTER TABLE print_queue ADD COLUMN selected_macro_ids TEXT")
 
     # Migration: Add target_parts_count column to projects for tracking total parts needed
     await _safe_execute(conn, "ALTER TABLE projects ADD COLUMN target_parts_count INTEGER")
@@ -5798,6 +5806,11 @@ async def _run_migrations(conn):
     # fresh install. SQLite has understood FALSE since 3.23, so this spelling
     # is the one that actually applies on both.
     await _safe_execute(conn, "ALTER TABLE notification_providers ADD COLUMN on_ha_sensor_alert BOOLEAN DEFAULT FALSE")
+
+    # Migration: AMS drying completion opt-in (#3714), on SQLite and PostgreSQL.
+    await _safe_execute(
+        conn, "ALTER TABLE notification_providers ADD COLUMN on_ams_drying_complete BOOLEAN DEFAULT FALSE"
+    )
 
     # Migration: auto-drying-suspended notification opt-in (#2770). Defaults ON:
     # it fires at most once per AMS unit, and only to say Bambuddy has STOPPED

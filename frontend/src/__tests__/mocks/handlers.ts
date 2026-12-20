@@ -120,6 +120,8 @@ const bulkHandlers = [
     asRecord(await fanOut(request, (id) => `/api/v1/printers/${id}/slot-presets`))),
   http.get('*/api/v1/bulk/ams-labels', async ({ request }) =>
     asRecord(await fanOut(request, (id) => `/api/v1/printers/${id}/ams-labels`))),
+  http.get('*/api/v1/bulk/external-slots', async ({ request }) =>
+    asRecord(await fanOut(request, (id) => `/api/v1/printers/${id}/external-slots`))),
   http.get('*/api/v1/bulk/card-plugs', async ({ request }) => {
     const plugs = await fanOut(request, (id) => `/api/v1/smart-plugs/by-printer/${id}`);
     const scripts = await fanOut(request, (id) => `/api/v1/smart-plugs/by-printer/${id}/scripts`);
@@ -531,6 +533,9 @@ export const handlers = [
   http.get('/api/v1/auth/tokens/all', () => HttpResponse.json([])),
   http.get('/api/v1/external-links/', () => HttpResponse.json([])),
   http.get('/api/v1/inventory/assignments', () => HttpResponse.json([])),
+  // The drying popover's plan (#3892): answered at once so a popover test that
+  // does not stub it falls back to the material preset without a network wait.
+  http.get('/api/v1/printers/:id/ams/:amsId/drying-plan', () => HttpResponse.json({ detail: 'Not stubbed' }, { status: 404 })),
   http.get('/api/v1/inventory/catalog', () => HttpResponse.json([])),
   http.get('/api/v1/inventory/colors', () => HttpResponse.json([])),
   http.get('/api/v1/inventory/locations', () => HttpResponse.json([])),
@@ -542,6 +547,7 @@ export const handlers = [
   http.get('/api/v1/notification-templates', () => HttpResponse.json([])),
   http.get('/api/v1/pending-uploads/', () => HttpResponse.json([])),
   http.get('/api/v1/printers/:id/ams-labels', () => HttpResponse.json([])),
+  http.get('/api/v1/printers/:id/external-slots', () => HttpResponse.json({})),
   http.get('/api/v1/printers/:id/inventory-remain', () =>
     HttpResponse.json({ inventory_remain_g: {}, slot_materials: [] }),
   ),

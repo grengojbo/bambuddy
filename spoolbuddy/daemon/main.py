@@ -25,6 +25,28 @@ logging.basicConfig(
 logger = logging.getLogger("spoolbuddy")
 logging.getLogger("daemon.pn5180").setLevel(logging.DEBUG)
 
+# Backoff for a scale that was not ready at boot (e.g. HX711 still settling).
+SCALE_RETRY_MIN_S = 5.0
+SCALE_RETRY_MAX_S = 60.0
+
+
+def _scale_diag_script(driver: str | None) -> str:
+    """Diagnostic script matching the configured load cell ADC."""
+    return "hx711_diag.py" if driver == "hx711" else "scale_diag.py"
+
+
+def _nfc_diag_script(driver: str | None, diagnostic: str) -> str:
+    """Diagnostic script matching the configured NFC reader.
+
+    The PN5180 scripts drive GPIO24/25 as RST/BUSY; on an MFRC522 board GPIO25
+    is the reader's RST, so running them left the reader dead until a restart.
+    mfrc522_diag.py both checks the chip and reads a tag, so it serves both
+    the NFC and the read-tag diagnostic.
+    """
+    if driver == "mfrc522":
+        return "mfrc522_diag.py"
+    return "read_tag.py" if diagnostic == "read_tag" else "pn5180_diag.py"
+
 
 def _spoolbuddy_env_path() -> Path:
     # installer writes this at <install>/spoolbuddy/.env; allow override for custom setups/tests
@@ -188,9 +210,17 @@ async def scale_poll_loop(config: Config, api: APIClient, shared: dict):
     """Continuous scale reading loop — reads at 100ms, reports at 1s intervals."""
     scale: ScaleReader = shared["scale"]
     display: DisplayControl = shared["display"]
+    # Held by the scale diagnostic so its subprocess owns the ADC lines alone.
+    scale_lock: asyncio.Lock = shared.setdefault("scale_lock", asyncio.Lock())
     if not scale.ok:
-        logger.warning("Scale not available, skipping scale polling")
-        return
+        delay = SCALE_RETRY_MIN_S
+        logger.warning("Scale not available, retrying every %.0f-%.0fs", SCALE_RETRY_MIN_S, SCALE_RETRY_MAX_S)
+        while True:
+            await asyncio.sleep(delay)
+            async with scale_lock:
+                if await asyncio.to_thread(scale.reinit):
+                    break
+            delay = min(delay * 2, SCALE_RETRY_MAX_S)
 
     last_report = 0.0
     last_reported_grams: float | None = None
@@ -200,7 +230,8 @@ async def scale_poll_loop(config: Config, api: APIClient, shared: dict):
     WAKE_THRESHOLD = 50.0  # Only wake display on large changes (spool placed/removed, not sensor bounce)
     try:
         while True:
-            result = await asyncio.to_thread(scale.read)
+            async with scale_lock:
+                result = await asyncio.to_thread(scale.read)
 
             if result is not None:
                 grams, stable, raw_adc = result
@@ -376,13 +407,13 @@ async def heartbeat_loop(config: Config, api: APIClient, start_time: float, shar
             elif cmd in ("run_nfc_diag", "run_scale_diag", "run_read_tag_diag"):
                 if cmd == "run_scale_diag":
                     diagnostic = "scale"
-                    script_name = "scale_diag.py"
+                    script_name = _scale_diag_script(config.scale_driver)
                 elif cmd == "run_read_tag_diag":
                     diagnostic = "read_tag"
-                    script_name = "read_tag.py"
+                    script_name = _nfc_diag_script(config.nfc_driver, diagnostic)
                 else:
                     diagnostic = "nfc"
-                    script_name = "pn5180_diag.py"
+                    script_name = _nfc_diag_script(config.nfc_driver, diagnostic)
                 script_path = Path(__file__).resolve().parent.parent / "scripts" / script_name
 
                 if diagnostic in ("nfc", "read_tag"):
@@ -392,6 +423,11 @@ async def heartbeat_loop(config: Config, api: APIClient, start_time: float, shar
                     if nfc_for_diag:
                         await asyncio.to_thread(nfc_for_diag.close)
                         shared["nfc"] = None
+
+                scale_lock = None
+                if diagnostic == "scale":
+                    scale_lock = shared.setdefault("scale_lock", asyncio.Lock())
+                    await scale_lock.acquire()
 
                 logger.info("Running %s diagnostic via %s", diagnostic, script_path)
                 try:
@@ -427,6 +463,8 @@ async def heartbeat_loop(config: Config, api: APIClient, start_time: float, shar
                         -1,
                     )
                 finally:
+                    if scale_lock is not None:
+                        scale_lock.release()
                     if diagnostic in ("nfc", "read_tag"):
                         logger.info("Reinitializing NFC continuous scan after diagnostic")
                         shared["nfc"] = NFCReader()
@@ -511,10 +549,11 @@ async def main():
     start_time = time.monotonic()
 
     # Initialize hardware before registration so we can report capabilities
-    nfc = NFCReader()
+    nfc = NFCReader(driver=config.nfc_driver)
     scale = ScaleReader(
         tare_offset=config.tare_offset,
         calibration_factor=config.calibration_factor,
+        driver=config.scale_driver,
     )
     display = DisplayControl()
 

@@ -9,6 +9,7 @@ import { SpoolBuddyQuickMenu } from './SpoolBuddyQuickMenu';
 import { useSpoolBuddyState } from '../../hooks/useSpoolBuddyState';
 import { useKioskDevice } from '../../hooks/useKioskDevice';
 import { useColorCatalogVersion } from '../../hooks/useColorCatalogVersion';
+import { useSpoolBuddyManifest } from '../../hooks/useSpoolBuddyManifest';
 import { api, spoolbuddyApi, type Printer, type PrinterStatus } from '../../api/client';
 import { VirtualKeyboard } from '../VirtualKeyboard';
 import { PageLoading } from '../PageLoading';
@@ -20,6 +21,7 @@ export function SpoolBuddyLayout() {
   // loads, for the same reason as the main Layout — SpoolBuddyInventoryPage
   // renders spool color names on mount. See #857.
   useColorCatalogVersion();
+  useSpoolBuddyManifest();
   const [selectedPrinterId, setSelectedPrinterId] = useState<number | null>(null);
   const [alert, setAlert] = useState<{ type: 'warning' | 'error' | 'info'; message: string } | null>(null);
   const [displayBrightness, setDisplayBrightness] = useState(100);
@@ -228,19 +230,11 @@ export function SpoolBuddyLayout() {
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
       >
-        {/* Pull-down handle — tap or swipe to open quick menu */}
-        <button
-          onClick={() => setQuickMenuOpen(true)}
-          className="w-full h-1.5 bg-bambu-dark-secondary flex justify-center items-center shrink-0 touch-none"
-          aria-label={t('spoolbuddy.quickMenu.open')}
-        >
-          <div className="w-8 h-0.5 rounded-full bg-zinc-600" />
-        </button>
-
         <SpoolBuddyTopBar
           selectedPrinterId={selectedPrinterId}
           onPrinterChange={setSelectedPrinterId}
           deviceOnline={effectiveDeviceOnline}
+          onOpenMenu={() => setQuickMenuOpen(true)}
         />
 
         <main className="flex-1 overflow-y-auto">

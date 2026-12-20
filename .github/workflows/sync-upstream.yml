@@ -1,0 +1,82 @@
+name: Sync upstream
+
+# Keep the fork's mirror branches and tags in step with maziggy/bambuddy.
+#
+# `main` and `dev` are pure mirrors: nothing of mine is ever committed there, so
+# GitHub's merge-upstream API can always fast-forward them. My own work lives on
+# `master` (the default branch) and is merged from `main` by hand — pulling
+# somebody else's release into my tree unattended is how silent breakage starts.
+#
+# Note this workflow must live on the default branch for `schedule` to fire,
+# which is why it sits on `master` rather than on a mirror.
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    # Don't run in anybody else's fork of this fork.
+    if: github.repository_owner == 'grengojbo'
+    steps:
+      # GITHUB_TOKEN can never be granted the `workflows` permission, so it is
+      # refused (422) whenever the upstream commits being mirrored touch
+      # .github/workflows — which upstream does every few days. SYNC_TOKEN is a
+      # fine-grained PAT scoped to this repo with Contents + Workflows write.
+      #
+      # Side effect: pushes made with a PAT do trigger workflows, so upstream's
+      # CI and CodeQL run on main/dev after each sync. That costs minutes but
+      # publishes nothing.
+      - name: Fast-forward mirror branches
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::SYNC_TOKEN secret is not set"
+            exit 1
+          fi
+          failed=""
+          for branch in main dev; do
+            echo "::group::$branch"
+            # merge-upstream is a no-op when already in sync and refuses to run
+            # (rather than clobbering) when the branch has diverged — exactly the
+            # safety we want from a mirror.
+            if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" \
+                -f branch="$branch"; then
+              echo "::error::merge-upstream failed for $branch"
+              failed="$failed $branch"
+            fi
+            echo "::endgroup::"
+          done
+          # Try both branches before failing, but do fail: a mirror that quietly
+          # stops moving is worse than a red run.
+          [ -z "$failed" ] || exit 1
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      # Tags stay on GITHUB_TOKEN deliberately: a tag push runs the workflow
+      # files *as of the tagged commit*, i.e. upstream's release workflows
+      # (Windows installer, Docker Hub publish), which would create releases
+      # in this fork. Pushes made with GITHUB_TOKEN trigger nothing. The tagged
+      # commits already arrived through the branch sync above, so the
+      # `workflows` permission check does not reject the tag refs.
+      # (docker-ghcr.yml only listens for `v*-jbo.*` anyway.)
+      - name: Mirror upstream tags
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/maziggy/bambuddy.git
+          # --force on both sides: upstream re-points a tag now and then (v1.3.0
+          # moved four commits on 2026-11-07), and a plain fetch refuses to
+          # clobber it, failing the whole job and leaving every later tag
+          # unmirrored. Our own v*-jbo.* tags never exist upstream, so the
+          # forced push leaves them as they are.
+          git fetch upstream --tags --force --quiet
+          git push origin --tags --force

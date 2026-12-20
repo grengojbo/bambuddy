@@ -27,6 +27,7 @@ from backend.app.core.auth import (
     RequirePrinterPermissionIfAuthEnabled,
     may_start_queue_item,
     require_clear_plate_permission,
+    require_library_cleanup_permission,
     require_ownership_permission,
 )
 from backend.app.core.config import settings
@@ -103,6 +104,7 @@ from backend.app.utils.threemf_tools import (
     extract_plate_metadata_from_3mf,
     extract_print_time_from_3mf,
     is_unsliced_3mf,
+    slice_filament_is_used,
 )
 
 logger = logging.getLogger(__name__)
@@ -222,11 +224,11 @@ def _extract_filament_types_from_3mf(file_path: Path, plate_id: int | None = Non
                                 used_grams = float(used_g)
                             except (ValueError, TypeError):
                                 used_grams = 0
-                            if used_grams > 0 and filament_type:
+                            if slice_filament_is_used(filament_elem, used_grams) and filament_type:
                                 types.add(filament_type)
                         break
             else:
-                # No plate_id specified - extract all filaments with used_g > 0
+                # No plate_id specified - extract all used filaments
                 for filament_elem in root.findall(".//filament"):
                     filament_type = filament_elem.get("type", "")
                     used_g = filament_elem.get("used_g", "0")
@@ -234,7 +236,7 @@ def _extract_filament_types_from_3mf(file_path: Path, plate_id: int | None = Non
                         used_grams = float(used_g)
                     except (ValueError, TypeError):
                         used_grams = 0
-                    if used_grams > 0 and filament_type:
+                    if slice_filament_is_used(filament_elem, used_grams) and filament_type:
                         types.add(filament_type)
 
     except Exception as e:
@@ -691,6 +693,7 @@ def _enrich_response(item: PrintQueueItem) -> PrintQueueItemResponse:
         "manual_start": item.manual_start,
         "filament_short": bool(item.filament_short),
         "skip_filament_check": bool(item.skip_filament_check),
+        "selected_macro_ids": json.loads(item.selected_macro_ids) if item.selected_macro_ids else None,
         "ams_mapping": ams_mapping_parsed,
         "plate_id": item.plate_id,
         "bed_levelling": item.bed_levelling,
@@ -1672,6 +1675,20 @@ async def add_to_queue(
     if switches_clears_plate_on:
         require_clear_plate_permission(actor)
 
+    # Removing the library file once it prints (#3880) deletes it, so it takes the library's
+    # delete permission for every file the job may consume: the job's own file, or each
+    # alternative, since the one that prints becomes the job's file. External files are
+    # never removed by the scheduler, and a job with an archive prints from the archive and
+    # leaves the library file alone, so neither counts.
+    if data.cleanup_library_after_dispatch:
+        if variant_specs:
+            consumed = [spec_file for _spec, spec_file, _model in variant_specs]
+        else:
+            consumed = [] if archive is not None else [library_file]
+        require_library_cleanup_permission(
+            actor, [f.created_by_id for f in consumed if f is not None and not f.is_external]
+        )
+
     # Cross-model safety gate (#2578): a G-code 3MF sliced for one model must
     # not be queued for dispatch to an incompatible model, whether the job
     # waits for any printer of a model or names one printer (#3843): the
@@ -1960,6 +1977,7 @@ async def add_to_queue(
             # start it, whatever the request asked for (#1620)
             manual_start=data.manual_start or review_required,
             skip_filament_check=data.skip_filament_check,
+            selected_macro_ids=json.dumps(data.selected_macro_ids) if data.selected_macro_ids else None,
             ams_mapping=ams_mapping_json,
             nozzle_rack_choice=nozzle_rack_choice_json,
             plate_id=plate_id,

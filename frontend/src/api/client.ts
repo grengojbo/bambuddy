@@ -1,6 +1,6 @@
 import type { KProfileWriteResult } from '../utils/kprofileWrite';
 import type { BambuCatalogColor } from '../utils/colors';
-import type { ArchivePlatesResponse, LibraryFilePlatesResponse } from '../types/plates';
+import type { ArchivePlatesResponse, LibraryFilePlatesResponse, MixedFilament } from '../types/plates';
 import { batched, byField, byId } from './batch';
 
 const API_BASE = '/api/v1';
@@ -603,12 +603,53 @@ export interface AMSUnit {
   dry_sf_reason: number[]; // Cannot-dry reasons (1=InsufficientPower, 8=NeedPluginPower)
   dry_target_temp: number | null; // Active-cycle target °C (Bambu does not echo)
   dry_filament: string | null;    // Active-cycle filament name we sent
+  dry_duration_hours?: number | null; // Active-cycle length we sent; null when unknown (started at the printer, or before a restart)
   module_type: string;    // "ams", "ams_f1", "n3f", "n3s", "n10a" (H3C AMS 3H)
   ams_type?: number | null;  // Bambu Studio's AMS type (utils/trayIds AmsType), 6 = AMS 3H
   // The AMS 3H dryer: its two slots (tray ids 0-8) and that zone's humidity (%) and temperature.
   dryer_slots?: number[];
   dryer_humidity?: number | null;
   dryer_temp?: number | null;
+}
+
+// What an AMS dryer should dry at (#3892), from GET .../ams/{ams_id}/drying-plan.
+// The same plan auto-drying uses; the popover only shows it.
+export interface DryingPlanTray {
+  slot: number;  // 0-based slot in the unit
+  material: string | null;  // null for an empty slot
+  filament_id: string | null;
+  name: string | null;  // Bambu Studio's preset name, else the tray's own
+  filament: string | null;
+  source: 'studio' | 'tag' | 'material' | null;  // null: no settings, not counted
+  temp: number | null;
+  hours: number | null;
+  fully_dryable: boolean | null;  // null when unknown
+  heat_distortion_temp: number | null;
+  opted_out: boolean;
+  limiting: boolean;  // set the plan's temperature
+  longest: boolean;  // set the plan's time
+  // The printer reports the slot empty; the inventory spool assigned to it
+  // (put in without feeding the filament) was planned instead.
+  assigned_not_loaded: boolean;
+  // A rack AMS slot the printer reports empty whose filament is fed to the
+  // same hotend through its bypass inlet: planned from that external input.
+  bypass: boolean;
+}
+
+export interface DryingPlan {
+  printer_id: number;
+  ams_id: number;
+  dryer: string;  // "n3f", "n3s", "n10a", "n11a"
+  printing: boolean;
+  dryer_slots: number[] | null;  // null: the dryer heats the whole unit
+  temp: number | null;
+  hours: number | null;
+  filament: string | null;
+  inlet_safe_temp: number | null;
+  pull_out_slots: number[];
+  limiting_slots: number[];
+  longest_slots: number[];
+  trays: DryingPlanTray[];
 }
 
 export interface ScheduledDrying {
@@ -716,6 +757,13 @@ export interface UsbCamera {
   capabilities: string[];
   driver?: string;
   formats?: string[];
+}
+
+/** Bambu Studio's "AMS Settings" toggles; the printer takes all three together. */
+export interface AmsUserSettings {
+  insertionRead: boolean;
+  startupRead: boolean;
+  remainCapacity: boolean;
 }
 
 /** A queue job heating the printer before its upload (#3839). Times are ISO UTC. */
@@ -868,6 +916,10 @@ export interface PrinterStatus {
   // AMS Filament Backup ("auto-switch" to a backup spool when one runs out).
   // true = ON, false = OFF, null = unknown / unsupported (A1 family).
   ams_filament_backup: boolean | null;
+  // Bambu Studio's "AMS Settings"; null until the printer reports them.
+  ams_insertion_read?: boolean | null;
+  ams_startup_read?: boolean | null;
+  ams_remain_capacity?: boolean | null;
   // Queue: printer is awaiting user ack that the build plate was cleared after a
   // finished/failed print. Persisted across restarts (#961).
   awaiting_plate_clear: boolean;
@@ -1857,9 +1909,9 @@ export interface AppSettings {
 
 // Direct label printing (#3612). Mirror of backend label_printers.
 export type LabelPrinterType = '' | 'brother_ql';
-export const LABEL_PRINTER_MODELS = ['QL-800', 'QL-810W', 'QL-820NWB'] as const;
+export const LABEL_PRINTER_MODELS = ['QL-600', 'QL-800', 'QL-810W', 'QL-820NWB'] as const;
 export type LabelPrinterModel = (typeof LABEL_PRINTER_MODELS)[number];
-export const LABEL_PRINTER_TAPES = ['12', '29', '38', '50', '54', '62', '29x90'] as const;
+export const LABEL_PRINTER_TAPES = ['12', '29', '38', '50', '54', '62', '29x90', '62x29'] as const;
 export type LabelPrinterTape = (typeof LABEL_PRINTER_TAPES)[number];
 
 // Brother DK continuous tape part numbers, shared by settings and label dialogs.
@@ -1875,6 +1927,7 @@ export const LABEL_PRINTER_TAPE_PARTS: Readonly<Partial<Record<string, string>>>
 // Nominal fixed media dimensions; the backend determines the printable area.
 export const LABEL_PRINTER_DIE_CUT: Readonly<Partial<Record<string, { width: number; length: number; part: string }>>> = {
   '29x90': { width: 29, length: 90, part: 'DK-11201' },
+  '62x29': { width: 62, length: 29, part: 'DK-11209' },
 };
 
 export type AppSettingsUpdate = Partial<Omit<AppSettings, 'octoeverywhere_api_key_configured'>>;
@@ -2255,6 +2308,9 @@ export interface SlicerPresetValues {
 }
 
 export interface SliceRequest {
+  // Bambu Studio mixed filaments (#3919): per-mix shares or gradient range and
+  // the mix's new color, written into the copy sent to the slicer only.
+  mixed_edits?: Array<{ slot_id: number; ratios?: number[]; gradient_range?: [number, number]; color: string }>;
   printer_preset_id?: number;
   process_preset_id?: number;
   filament_preset_id?: number;
@@ -2293,6 +2349,20 @@ export interface SliceRequest {
   // onto the resolved process JSON after the designer's carried tweaks, so an
   // explicit choice here wins. Omitted when the panel is untouched.
   process_overrides?: Record<string, string | string[]>;
+  // Filament settings per slot (#3878), same plate order as
+  // `filament_presets`: one sparse `{setting: value}` map each of the values
+  // the user typed, which win over the preset and over the file's values
+  // carried by `design_filament_setting_keys`. The backend takes nozzle_temperature,
+  // nozzle_temperature_initial_layer, filament_flow_ratio,
+  // filament_retraction_length and filament_max_volumetric_speed, drops
+  // anything else or out of range with a warning (as for process_overrides),
+  // and writes them into that slot's filament profile after the preset. Omitted when nothing is set.
+  filament_setting_overrides?: Record<string, string>[];
+  // Per slot, the filament settings to carry from the source 3MF's own
+  // filament in that slot (#3878): keys only, like `design_overrides`; the
+  // backend reads the values from the file and honours only the keys the file
+  // changed for that slot. Omitted when none is ticked.
+  design_filament_setting_keys?: string[][];
   // Design settings carried from the source 3MF (#2622) — a list of keys the
   // file flags as changed from the system preset, not values.
   design_overrides?: string[];
@@ -3334,8 +3404,35 @@ export interface PrintBatch {
   plates: PrintBatchPlateProgress[];
 }
 
+export type MacroEvent = 'print_started' | 'layer_reached';
+
+/** A printer action run when a print reaches an event, opted into per job. */
+export interface MacroInput {
+  name: string;
+  description?: string | null;
+  event: MacroEvent;
+  mqtt_action: string;
+  mqtt_action_param?: string | null;
+  trigger_layer?: number | null;
+  delay_seconds: number;
+  printer_models: string[];
+  enabled: boolean;
+}
+
+export interface Macro extends MacroInput {
+  id: number;
+  action_type: string;
+}
+
+export interface MacroMeta {
+  events: MacroEvent[];
+  actions: { id: string; label: string; default: string; choices: { value: string; label: string }[] }[];
+}
+
 export interface PrintQueueItemCreate {
   printer_id?: number | null;  // null = unassigned
+  // Event macros (ids) to run for this job; none run unless ticked here.
+  selected_macro_ids?: number[] | null;
   target_model?: string | null;  // Target printer model (mutually exclusive with printer_id)
   target_location?: string | null;  // Target location filter (only used with target_model)
   filament_overrides?: Array<{ slot_id: number; type: string; color: string; color_name?: string; tray_info_idx?: string; force_color_match?: boolean }> | null;
@@ -3717,6 +3814,7 @@ export interface NotificationProvider {
   // AMS environmental alarms (regular AMS)
   on_ams_humidity_high: boolean;
   on_ams_temperature_high: boolean;
+  on_ams_drying_complete: boolean;
   on_ams_drying_suspended: boolean;
   // AMS-HT environmental alarms
   on_ams_ht_humidity_high: boolean;
@@ -3790,6 +3888,7 @@ export interface NotificationProviderCreate {
   // AMS environmental alarms (regular AMS)
   on_ams_humidity_high?: boolean;
   on_ams_temperature_high?: boolean;
+  on_ams_drying_complete?: boolean;
   on_ams_drying_suspended?: boolean;
   // AMS-HT environmental alarms
   on_ams_ht_humidity_high?: boolean;
@@ -3856,6 +3955,7 @@ export interface NotificationProviderUpdate {
   // AMS environmental alarms (regular AMS)
   on_ams_humidity_high?: boolean;
   on_ams_temperature_high?: boolean;
+  on_ams_drying_complete?: boolean;
   on_ams_drying_suspended?: boolean;
   // AMS-HT environmental alarms
   on_ams_ht_humidity_high?: boolean;
@@ -5707,6 +5807,20 @@ const amsLabelsBatch = batched(
   async (ids) => byId(await request<Record<string, Record<number, string>>>(`/bulk/ams-labels?${idsParam(ids)}`)),
 );
 
+/** Name and link of one external spool input (#3874); either may be null. */
+export interface ExternalSlotSetting {
+  name: string | null;
+  link: string | null;
+}
+
+/** A printer's external slot settings keyed by global tray id (254/255, 247-253 on a rack printer). */
+export type ExternalSlotSettings = Record<number, ExternalSlotSetting>;
+
+const externalSlotsBatch = batched(
+  (id) => request<ExternalSlotSettings>(`/printers/${id}/external-slots`),
+  async (ids) => byId(await request<Record<string, ExternalSlotSettings>>(`/bulk/external-slots?${idsParam(ids)}`)),
+);
+
 type PrinterCardPlugs = { plug: SmartPlug | null; scripts: SmartPlug[] };
 const cardPlugs = async (ids: number[]) =>
   byId(await request<Record<string, PrinterCardPlugs>>(`/bulk/card-plugs?${idsParam(ids)}`));
@@ -6189,6 +6303,12 @@ export const api = {
       `/printers/${printerId}/home-axes?axes=${axes}`,
       { method: 'POST' }
     ),
+  // Release the stepper motors (M84) so the toolhead can be moved by hand.
+  disableSteppers: (printerId: number) =>
+    request<{ success: boolean; message: string; confirmed: boolean }>(
+      `/printers/${printerId}/disable-steppers`,
+      { method: 'POST' }
+    ),
 
   // Chamber Light Control
   setChamberLight: (printerId: number, on: boolean) =>
@@ -6202,6 +6322,8 @@ export const api = {
       `/printers/${printerId}/drying/start?ams_id=${amsId}&temp=${temp}&duration=${duration}&filament=${encodeURIComponent(filament)}&rotate_tray=${rotateTray}`,
       { method: 'POST' }
     ),
+  getDryingPlan: (printerId: number, amsId: number) =>
+    request<DryingPlan>(`/printers/${printerId}/ams/${amsId}/drying-plan`),
   stopDrying: (printerId: number, amsId: number) =>
     request<{ status: string; ams_id: number }>(
       `/printers/${printerId}/drying/stop?ams_id=${amsId}`,
@@ -6235,6 +6357,12 @@ export const api = {
   setAmsFilamentBackup: (printerId: number, enabled: boolean) =>
     request<{ success: boolean; ams_filament_backup: boolean }>(
       `/printers/${printerId}/ams-backup?enabled=${enabled}`,
+      { method: 'POST' }
+    ),
+  setAmsUserSettings: (printerId: number, settings: AmsUserSettings) =>
+    request<{ success: boolean; confirmed: boolean }>(
+      `/printers/${printerId}/ams-settings?insertion_read=${settings.insertionRead}` +
+        `&startup_read=${settings.startupRead}&remain_capacity=${settings.remainCapacity}`,
       { method: 'POST' }
     ),
 
@@ -6363,6 +6491,7 @@ export const api = {
           used_grams: number;
           used_meters: number;
         }>;
+        mixed_filaments?: MixedFilament[];
       }>;
       is_multi_plate: boolean;
       // The bed the file was prepared for (#3813); null when it does not say.
@@ -7062,6 +7191,10 @@ export const api = {
         /** Slicer filament preset id, e.g. GFG03; '' when the 3MF names none. */
         tray_info_idx?: string;
       }>;
+      /** The plate's mixed filaments, never part of `filaments` (#3901). */
+      mixed_filaments?: MixedFilament[];
+      /** The project has a variable layer height profile (#3919). */
+      variable_layer_height?: boolean;
     }>(`/archives/${archiveId}/filament-requirements${qs.toString() ? `?${qs}` : ''}`);
   },
   uploadArchivesBulk: async (files: File[], printerId?: number): Promise<BulkUploadResult> => {
@@ -7770,6 +7903,14 @@ export const api = {
       method: 'DELETE',
     }),
 
+  // External spool inputs: display name + link (#3874)
+  getExternalSlots: (printerId: number) => externalSlotsBatch(printerId),
+  saveExternalSlot: (printerId: number, trayId: number, setting: ExternalSlotSetting) =>
+    request<ExternalSlotSetting>(`/printers/${printerId}/external-slots/${trayId}`, {
+      method: 'PUT',
+      body: JSON.stringify(setting),
+    }),
+
   configureAmsSlot: (
     printerId: number,
     amsId: number,
@@ -8442,6 +8583,16 @@ export const api = {
       method: 'POST',
     }),
   getUpdateStatus: () => request<UpdateStatus>('/updates/status'),
+
+  // Event macros
+  getMacroMeta: () => request<MacroMeta>('/macros/meta'),
+  getMacros: (params: { enabledOnly?: boolean } = {}) =>
+    request<Macro[]>(`/macros/${params.enabledOnly ? '?enabled_only=true' : ''}`),
+  createMacro: (data: MacroInput) =>
+    request<Macro>('/macros/', { method: 'POST', body: JSON.stringify(data) }),
+  updateMacro: (id: number, data: MacroInput) =>
+    request<Macro>(`/macros/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
+  deleteMacro: (id: number) => request<void>(`/macros/${id}`, { method: 'DELETE' }),
 
   // Maintenance
   getMaintenanceTypes: () => request<MaintenanceType[]>('/maintenance/types'),
@@ -9204,6 +9355,10 @@ export const api = {
         /** Slicer filament preset id, e.g. GFG03; '' when the 3MF names none. */
         tray_info_idx?: string;
       }>;
+      /** The plate's mixed filaments, never part of `filaments` (#3901). */
+      mixed_filaments?: MixedFilament[];
+      /** The project has a variable layer height profile (#3919). */
+      variable_layer_height?: boolean;
     }>(`/library/files/${fileId}/filament-requirements${qs.toString() ? `?${qs}` : ''}`);
   },
 

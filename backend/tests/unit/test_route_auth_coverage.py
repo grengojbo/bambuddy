@@ -139,10 +139,12 @@ _PUBLIC_ROUTES: frozenset[tuple[str, str]] = frozenset(
         # ---- Static / SPA routes (not user data) ----
         ("GET", "/"),
         ("GET", "/manifest.json"),
+        ("GET", "/manifest-spoolbuddy.json"),
         ("GET", "/sw-register.js"),
         ("GET", "/sw.js"),
         # HEAD twins of the three PWA files (#1460), one route per method
         ("HEAD", "/manifest.json"),
+        ("HEAD", "/manifest-spoolbuddy.json"),
         ("HEAD", "/sw-register.js"),
         ("HEAD", "/sw.js"),
         # SPA catch-all — serves index.html for client-side routing. No backend data path.

@@ -26,6 +26,7 @@ from backend.app.utils.printer_models import model_rack_ams
 from backend.app.utils.tray_ids import (
     RACK_SLOT_COUNT,
     TrayLayout,
+    decode_wire_slot,
     external_slot_index,
     is_ams_ht_id,
     is_external_tray,
@@ -441,7 +442,7 @@ class PrinterManager:
         self._on_print_progress: Callable[[int, int], None] | None = None
         self._on_bed_temp_update: Callable[[int, float], None] | None = None
         self._on_drying_complete: Callable[[int, int], None] | None = None
-        self._on_drying_cycle_end: Callable[[int, DryingCycleEnd], None] | None = None
+        self._on_drying_cycle_end: Callable[[int, DryingCycleEnd], Awaitable[None]] | None = None
         self._on_assignment_verified: Callable[[int, int, int, bool, dict], None] | None = None
         self._on_tray_change: Callable[[int, int, int], None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -812,7 +813,7 @@ class PrinterManager:
         """
         self._on_drying_complete = callback
 
-    def set_drying_cycle_end_callback(self, callback: Callable[[int, DryingCycleEnd], None]):
+    def set_drying_cycle_end_callback(self, callback: Callable[[int, DryingCycleEnd], Awaitable[None]]):
         """Set callback for the end of an AMS drying cycle (#2863).
 
         Receives ``(printer_id, DryingCycleEnd)`` on the same edge as the
@@ -1462,6 +1463,8 @@ def resolve_expected_tray(
     - ``4``-``15`` -> already a global regular-AMS ID, returned as-is
 
     A printer with a rack AMS (``tray_layout``) reports the rack's raw slot 0-8.
+    With another AMS attached as well, a slot 0-3 is placed by the mapping or
+    not at all (#3906).
 
     Returns ``None`` for anything it can't place, so the caller surfaces a
     "check the printer" message instead of pointing at the wrong slot.
@@ -1471,6 +1474,19 @@ def resolve_expected_tray(
     layout = tray_layout or TrayLayout()
     if layout.rack_units:
         rack_tray = layout.raw_slot_to_global(raw_slot)
+        rack_ids = {uid for uid, _ in layout.rack_units}
+        if (
+            rack_tray is not None
+            and 0 <= raw_slot <= 3
+            and any(uid not in rack_ids and not is_ht for uid, is_ht in ams_layout)
+        ):
+            # An AMS on a rack input reports the same bare slot (#3906): the
+            # print's mapping names the one at it, else it can't be placed.
+            mapped = {decode_wire_slot(v, layout) for v in mapping_raw} if isinstance(mapping_raw, list) else set()
+            candidates = set(mapped_trays_with_slot(mapping_raw, raw_slot))
+            if rack_tray in mapped:
+                candidates.add(rack_tray)
+            return candidates.pop() if len(candidates) == 1 else None
         if rack_tray is not None:
             return rack_tray
         return raw_slot if is_ams_ht_id(raw_slot) or layout.is_external(raw_slot) else None
@@ -1635,6 +1651,10 @@ def ams_units_to_dicts(
         target = (drying_targets or {}).get(ams_id_int)
         dry_target_temp: int | None = None
         dry_filament: str | None = None
+        # The cycle's length as sent, for the popover's progress bar (#3892).
+        # Unknown, like the temperature, for a cycle started at the printer
+        # or before Bambuddy restarted.
+        dry_duration_hours: int | None = None
         if target:
             temp_val = target.get("temp")
             fil_val = target.get("filament") or ""
@@ -1645,6 +1665,10 @@ def ams_units_to_dicts(
                     dry_target_temp = None
             if fil_val:
                 dry_filament = str(fil_val)
+            try:
+                dry_duration_hours = int(target["duration_hours"]) if target.get("duration_hours") else None
+            except (TypeError, ValueError):
+                dry_duration_hours = None
         if not dry_filament:
             dry_filament = uniform_tray_filament_hint([tray.get("tray_type") or "" for tray in trays])
 
@@ -1677,6 +1701,7 @@ def ams_units_to_dicts(
                 # Active-cycle filament name + target temperature
                 "dry_target_temp": dry_target_temp,
                 "dry_filament": dry_filament,
+                "dry_duration_hours": dry_duration_hours,
                 # Module type: "ams", "n3f", "n3s", "n10a" (from get_version)
                 "module_type": str(ams_data.get("module_type") or ""),
                 "ams_type": int(unit_kind),
@@ -1914,6 +1939,9 @@ def printer_state_to_dict(
         # True / False / None. None = unknown or unsupported (A1 family). UI
         # uses this to drive the small status icon next to the AMS drying icon.
         "ams_filament_backup": state.ams_filament_backup,
+        "ams_insertion_read": state.ams_insertion_read,
+        "ams_startup_read": state.ams_startup_read,
+        "ams_remain_capacity": state.ams_remain_capacity,
         # Calibration stage tracking
         "stg_cur": state.stg_cur,
         "stg_cur_name": get_derived_status_name(state, model),

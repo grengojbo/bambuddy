@@ -4753,6 +4753,20 @@ class TestStartPrintAmsMapping:
         cmd = self._get_published_command(mqtt_client)
         assert cmd["nozzle_offset_cali"] == 0
 
+    @pytest.mark.parametrize("model", ["H3C", "N10", "P3C", "N11"])
+    def test_nozzle_offset_cali_sent_to_rack_printers(self, mqtt_client, model):
+        """H3C / P3C: one extruder, hotends from a rack. Bambu Studio offers the
+        calibration and sends auto (2); a multi-hotend job sent with 0 was
+        refused with 0502-4014 (#3886)."""
+        mqtt_client.model = model
+        mqtt_client.start_print("test.3mf")
+        assert self._get_published_command(mqtt_client)["nozzle_offset_cali"] == 2
+
+    def test_nozzle_offset_cali_off_on_a_rack_printer(self, mqtt_client):
+        mqtt_client.model = "H3C"
+        mqtt_client.start_print("test.3mf", nozzle_offset_cali="off")
+        assert self._get_published_command(mqtt_client)["nozzle_offset_cali"] == 0
+
 
 class TestStartPrintUniqueIdentityFields:
     """Regression guard: project_id/subtask_id/task_id must be unique per submission (#1011).
@@ -8236,7 +8250,7 @@ class TestKProfileWriteAcks:
     def test_writers_return_their_sequence_id(self, mqtt_client):
         seq = mqtt_client.set_kprofile(filament_id="GFL99", name="test", k_value="0.022000")
         assert seq == self._sent(mqtt_client)["sequence_id"]
-        assert seq in mqtt_client._pending_cali_acks
+        assert mqtt_client._acks.is_pending(seq)
 
     def test_writers_return_none_when_disconnected(self, mqtt_client):
         mqtt_client.state.connected = False
@@ -8309,14 +8323,14 @@ class TestKProfileWriteAcks:
     async def test_pending_slot_is_released(self, mqtt_client):
         seq = mqtt_client.set_kprofile(filament_id="GFL99", name="test", k_value="0.022000")
         await mqtt_client.await_cali_ack(seq, timeout=0.3)
-        assert mqtt_client._pending_cali_acks == {}
+        assert mqtt_client._acks.pending_count == 0
 
     def test_delete_ack_is_matched_too(self, mqtt_client):
         seq = mqtt_client.delete_kprofile(cali_idx=1, filament_id="GFL99", nozzle_id="HH00-0.4")
         mqtt_client._process_message(
             {"print": {"command": "extrusion_cali_del", "result": "success", "sequence_id": seq}}
         )
-        assert mqtt_client._pending_cali_acks[seq]["result"] == "success"
+        assert mqtt_client._acks.answer(seq)["result"] == "success"
 
 
 class TestKProfileRequestCorrelation:
@@ -8924,6 +8938,15 @@ class TestDryingCycleEndReport:
         assert report.start_seen is True
         assert report.target_temp is None
 
+    def test_a_regular_ams_dries_the_whole_unit(self, mqtt_client):
+        """Only a rack AMS names slots (#3891); here every spool was dried."""
+        self._push(mqtt_client, 0)
+        self._push(mqtt_client, 360)
+        self._push(mqtt_client, 0)
+
+        [report] = mqtt_client._cycle_reports
+        assert report.slots is None
+
     def test_first_sighting_mid_cycle_is_not_the_start(self, mqtt_client):
         """Bambuddy came up while the AMS was already drying."""
         self._push(mqtt_client, 200)
@@ -8989,3 +9012,26 @@ class TestDryingCycleEndReport:
         assert report.target_temp == 65
         assert report.target_hours == 2
         assert report.peak_minutes == 120
+
+
+class TestNozzleOffsetCaliModelListsAgree:
+    """NOZZLE_OFFSET_CALI_MODELS is kept in the backend and in frontend utils/printerModel.ts (#3886)."""
+
+    def test_frontend_and_backend_lists_match(self):
+        import re
+        from pathlib import Path
+
+        from backend.app.utils.printer_models import NOZZLE_OFFSET_CALI_MODELS
+
+        relative = Path("frontend") / "src" / "utils" / "printerModel.ts"
+        source = next(
+            (c for parent in Path(__file__).resolve().parents if (c := parent / relative).is_file()),
+            None,
+        )
+        if source is None:
+            pytest.skip("frontend sources not present in this checkout")
+        match = re.search(
+            r"const NOZZLE_OFFSET_CALI_MODELS = new Set\(\[(.*?)\]\)", source.read_text(encoding="utf-8"), re.DOTALL
+        )
+        assert match, "NOZZLE_OFFSET_CALI_MODELS not found in printerModel.ts"
+        assert set(re.findall(r"'([^']+)'", match.group(1))) == set(NOZZLE_OFFSET_CALI_MODELS)
