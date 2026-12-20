@@ -133,11 +133,96 @@ class TestBmcuBlankTray:
         assignment_id = await _OccupiedSlot._assignment(db_session, printer, spool)
 
         ams_data = [
-            {"id": 1, **BMCU, "tray": [{"id": 1, "exists": True, "tray_type": "PETG", "tray_color": "00FF00FF"}]}
+            {"id": 1, **BMCU, "tray": [{"id": 1, "exists": True, "tray_type": "PETG", "tray_color": "C12E1FFF"}]}
         ]
         await _OccupiedSlot._run(printer.id, ams_data, _status(ams_data))
 
         assert not await _survives(db_session, assignment_id)
+
+
+def _default_unit(tray_id=1, tray_color="00FF00FF", **unit_fields):
+    return [
+        {
+            "id": 1,
+            **unit_fields,
+            "tray": [{"id": tray_id, "exists": True, "tray_type": "PETG", "tray_color": tray_color, "state": 3}],
+        }
+    ]
+
+
+class TestBmcuDefaultSlot:
+    """A BMCU that lost its slot memory reports a fixed filament per slot.
+
+    Production, after a power-on: PETG in red, green, blue and grey for slots
+    1 to 4, seconds apart, over a black PETG, a yellow PLA, a white PETG and a
+    black PETG. All four assignments were deleted, and the next print's usage
+    was not charged to any spool.
+    """
+
+    @staticmethod
+    async def _run(printer_id, ams_data, *, sent=True):
+        from unittest.mock import AsyncMock, patch
+
+        with patch(
+            "backend.app.api.routes.inventory.apply_spool_to_slot_via_mqtt", AsyncMock(return_value=sent)
+        ) as apply:
+            await _OccupiedSlot._run(printer_id, ams_data, _status(ams_data))
+        return apply
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_the_assignment_stays_and_the_slot_is_configured_again(
+        self, async_client: AsyncClient, printer_factory, spool_factory, db_session: AsyncSession
+    ):
+        printer = await printer_factory(name="A1 Mini")
+        spool = await spool_factory(material="PLA", rgba="8A8F92FF")
+        assignment_id = await _OccupiedSlot._assignment(db_session, printer, spool)
+
+        apply = await self._run(printer.id, _default_unit(**BMCU))
+
+        assert await _survives(db_session, assignment_id)
+        apply.assert_awaited_once()
+
+        # The printer repeats the default until the setting lands: sent once.
+        apply = await self._run(printer.id, _default_unit(**BMCU))
+        assert await _survives(db_session, assignment_id)
+        apply.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_it_is_tried_again_when_nothing_could_be_sent(
+        self, async_client: AsyncClient, printer_factory, spool_factory, db_session: AsyncSession
+    ):
+        printer = await printer_factory(name="A1 Mini")
+        spool = await spool_factory(material="PLA", rgba="8A8F92FF")
+        assignment_id = await _OccupiedSlot._assignment(db_session, printer, spool)
+
+        await self._run(printer.id, _default_unit(**BMCU), sent=False)
+        apply = await self._run(printer.id, _default_unit(**BMCU))
+
+        assert await _survives(db_session, assignment_id)
+        apply.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    @pytest.mark.parametrize(
+        ("unit", "why"),
+        [
+            (_default_unit(**BAMBU_AMS_LITE), "a Bambu AMS has no such default"),
+            (_default_unit(tray_color="FF0000FF", **BMCU), "red is slot 1's default, not slot 2's"),
+        ],
+    )
+    async def test_anything_else_still_unlinks(
+        self, unit, why, async_client: AsyncClient, printer_factory, spool_factory, db_session: AsyncSession
+    ):
+        printer = await printer_factory(name="A1 Mini")
+        spool = await spool_factory(material="PLA", rgba="8A8F92FF")
+        assignment_id = await _OccupiedSlot._assignment(db_session, printer, spool)
+
+        apply = await self._run(printer.id, unit)
+
+        assert not await _survives(db_session, assignment_id), why
+        apply.assert_not_awaited()
 
 
 class TestAmsLiteVersionReport:
