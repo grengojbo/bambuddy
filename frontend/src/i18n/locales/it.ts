@@ -8902,6 +8902,11 @@ export default {
       tare: 'Tara',
       calibrate: 'Calibra',
     },
+    tare: {
+      action: 'Imposta il peso della bobina vuota dalla bilancia',
+      hint: 'Solo per una bobina nuova e piena. Il peso sulla bilancia oltre quello del filamento viene considerato bobina vuota. Modifica solo questa bobina.',
+      saveFailed: 'Impossibile salvare il peso della bobina vuota',
+    },
     spool: {
       remaining: 'Rimanente',
       material: 'Materiale',

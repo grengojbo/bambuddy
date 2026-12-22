@@ -8968,6 +8968,11 @@ export default {
       tare: 'Taruj',
       calibrate: 'Kalibruj',
     },
+    tare: {
+      action: 'Pobierz wagę pustej szpuli z wagi',
+      hint: 'Tylko dla nowej, pełnej szpuli. To, co waga pokazuje ponad wagę filamentu, liczy się jako pusta szpula. Zmienia tylko tę szpulę.',
+      saveFailed: 'Nie udało się zapisać wagi pustej szpuli',
+    },
     spool: {
       remaining: 'Pozostało',
       material: 'Materiał',

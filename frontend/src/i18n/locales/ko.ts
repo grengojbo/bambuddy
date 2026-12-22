@@ -8563,6 +8563,11 @@ export default {
       tare: '영점 조정',
       calibrate: '보정'
     },
+    tare: {
+      action: '저울 값으로 빈 스풀 무게 설정',
+      hint: '가득 찬 새 스풀에만 사용하세요. 저울 값에서 필라멘트 무게를 뺀 나머지를 빈 스풀 무게로 봅니다. 이 스풀만 변경됩니다.',
+      saveFailed: '빈 스풀 무게를 저장하지 못했습니다',
+    },
     spool: {
       remaining: '남은 양',
       material: '재료',

@@ -8923,6 +8923,11 @@ export default {
       tare: 'Tara',
       calibrate: 'Calibrar',
     },
+    tare: {
+      action: 'Tomar de la báscula el peso de la bobina vacía',
+      hint: 'Solo para una bobina nueva y llena. Lo que la báscula marca por encima del peso del filamento se toma como bobina vacía. Solo cambia esta bobina.',
+      saveFailed: 'No se pudo guardar el peso de la bobina vacía',
+    },
     spool: {
       remaining: 'Restante',
       material: 'Material',

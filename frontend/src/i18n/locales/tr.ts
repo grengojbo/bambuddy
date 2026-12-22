@@ -8859,6 +8859,11 @@ export default {
       tare: 'Dara',
       calibrate: 'Kalibre Et',
     },
+    tare: {
+      action: 'Boş makara ağırlığını tartıdan al',
+      hint: 'Yalnızca yeni ve dolu bir makara için. Tartıda filament ağırlığını aşan kısım boş makara sayılır. Yalnızca bu makara değişir.',
+      saveFailed: 'Boş makara ağırlığı kaydedilemedi',
+    },
     spool: {
       remaining: 'Kalan',
       material: 'Malzeme',
