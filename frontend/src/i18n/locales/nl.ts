@@ -8842,6 +8842,11 @@ export default {
       tare: 'Tarreren',
       calibrate: 'Kalibreren',
     },
+    tare: {
+      action: 'Leeg spoelgewicht van de weegschaal overnemen',
+      hint: 'Alleen voor een nieuwe, volle spoel. Wat de weegschaal boven het filamentgewicht aangeeft, telt als lege spoel. Wijzigt alleen deze spoel.',
+      saveFailed: 'Kan het lege spoelgewicht niet opslaan',
+    },
     spool: {
       remaining: 'Resterend',
       material: 'Materiaal',

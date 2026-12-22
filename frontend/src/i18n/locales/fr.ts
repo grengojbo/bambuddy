@@ -8779,6 +8779,11 @@ export default {
       tare: 'Tarer',
       calibrate: 'Calibrer',
     },
+    tare: {
+      action: 'Définir le poids de la bobine vide avec la balance',
+      hint: 'Uniquement pour une bobine neuve et pleine. Ce qui dépasse le poids du filament sur la balance est compté comme bobine vide. Ne modifie que cette bobine.',
+      saveFailed: 'Impossible d’enregistrer le poids de la bobine vide',
+    },
     spool: {
       remaining: 'Restant',
       material: 'Matériau',

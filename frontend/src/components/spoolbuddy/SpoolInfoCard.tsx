@@ -4,6 +4,7 @@ import { Check, AlertTriangle, RefreshCw, Unlink } from 'lucide-react';
 import type { MatchedSpool, UnknownTagData } from '../../hooks/useSpoolBuddyState';
 import { spoolbuddyApi } from '../../api/client';
 import { SpoolIcon } from './SpoolIcon';
+import { SpoolTareAction } from './SpoolTareAction';
 import { resolveSpoolColorName, spoolColorString } from '../../utils/colors';
 import { DEFAULT_CORE_WEIGHT_G } from '../../utils/weight';
 
@@ -163,6 +164,7 @@ export function SpoolInfoCard({ spool, scaleWeight, onClose, onSyncWeight, onAss
             <span className="text-zinc-500">{'\u2014'}</span>
           )}
         </div>
+        <SpoolTareAction spool={spool} coreWeight={coreWeight} grossWeight={grossWeight} />
         <div className="flex justify-between items-center">
           <span className="text-zinc-500">{t('spoolbuddy.dashboard.tagId', 'Tag')}</span>
           <span className="font-mono text-xs text-zinc-400 truncate max-w-[120px]" title={spool.tag_uid || ''}>

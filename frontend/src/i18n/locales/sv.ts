@@ -8873,6 +8873,11 @@ errors: {
       tare: 'Tara',
       calibrate: 'Kalibrera',
     },
+    tare: {
+      action: 'Hämta tom rullvikt från vågen',
+      hint: 'Endast för en ny, full rulle. Det vågen visar utöver filamentvikten räknas som tom rulle. Ändrar bara den här rullen.',
+      saveFailed: 'Det gick inte att spara den tomma rullvikten',
+    },
     spool: {
       remaining: 'Återstående',
       material: 'Material',

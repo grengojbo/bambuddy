@@ -8776,6 +8776,11 @@ export default {
       tare: '去皮',
       calibrate: '校準',
     },
+    tare: {
+      action: '用秤的讀數設定空盤重量',
+      hint: '僅適用於全新的滿盤耗材。秤上超出耗材重量的部分計為空盤重量。只變更此耗材盤。',
+      saveFailed: '無法儲存空盤重量',
+    },
     spool: {
       remaining: '剩餘',
       material: '材料',

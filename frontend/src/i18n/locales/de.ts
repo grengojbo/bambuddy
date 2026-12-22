@@ -8791,6 +8791,11 @@ export default {
       tare: 'Tarieren',
       calibrate: 'Kalibrieren',
     },
+    tare: {
+      action: 'Leergewicht der Spule von der Waage übernehmen',
+      hint: 'Nur für eine neue, volle Spule. Was über das Filamentgewicht hinaus auf der Waage liegt, gilt als Leergewicht. Ändert nur diese Spule.',
+      saveFailed: 'Leergewicht der Spule konnte nicht gespeichert werden',
+    },
     spool: {
       remaining: 'Verbleibend',
       material: 'Material',

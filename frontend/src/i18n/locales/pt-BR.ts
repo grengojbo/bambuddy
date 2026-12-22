@@ -8778,6 +8778,11 @@ export default {
       tare: 'Tarar',
       calibrate: 'Calibrar',
     },
+    tare: {
+      action: 'Definir o peso do carretel vazio pela balança',
+      hint: 'Somente para um carretel novo e cheio. O que a balança marca além do peso do filamento conta como carretel vazio. Altera apenas este carretel.',
+      saveFailed: 'Não foi possível salvar o peso do carretel vazio',
+    },
     spool: {
       remaining: 'Restante',
       material: 'Material',

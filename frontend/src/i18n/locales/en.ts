@@ -8845,6 +8845,11 @@ export default {
       tare: 'Tare',
       calibrate: 'Calibrate',
     },
+    tare: {
+      action: 'Set empty spool weight from scale',
+      hint: 'Only for a new, full spool. The rest of the weight on the scale counts as the empty spool. Changes this spool only.',
+      saveFailed: 'Could not save the empty spool weight',
+    },
     spool: {
       remaining: 'Remaining',
       material: 'Material',
