@@ -38,7 +38,8 @@ import {
   inventoryLocationsQueryKey,
   invalidateSpoolAndLocationQueries,
 } from '../utils/inventoryQueries';
-import { aggregateGroupSpool } from '../utils/inventoryGrouping';
+import { aggregateGroupSpool, stockByColor } from '../utils/inventoryGrouping';
+import { StockByColorPanel } from '../components/StockByColorPanel';
 import {
   locationSensorReadingAlertStatus,
   locationSensorValueColorClass,
@@ -701,6 +702,8 @@ function InventoryPage({ spoolmanMode = false, spoolmanModeReady = true }: { spo
   const [sortState, setSortState] = useState<SortState>(loadSortState);
   const [columnConfig, setColumnConfig] = useState<ColumnConfig[]>(loadColumnConfig);
   const [showColumnModal, setShowColumnModal] = useState(false);
+  // The stock per material, subtype and colour, opened from By Material (#3284)
+  const [showStockByColor, setShowStockByColor] = useState(false);
   const [groupSimilar, setGroupSimilar] = useState(() => {
     try {
       return localStorage.getItem('bambuddy-inventory-group') === 'true';
@@ -1325,6 +1328,14 @@ function InventoryPage({ spoolmanMode = false, spoolmanModeReady = true }: { spo
     return map;
   }, [usedLocationIds, locationReadingsQueries]);
 
+  // What is left of each colour, for the By colour panel (#3284). Named
+  // colorCatalogVersion: colour names come from the catalog.
+  const colorStock = useMemo(() => {
+    void colorCatalogVersion;
+    if (!spools || !showStockByColor) return [];
+    return stockByColor(spools, (s) => resolveSpoolColorName(s.color_name, s.rgba, s.color_name_is_synthesized));
+  }, [spools, showStockByColor, colorCatalogVersion]);
+
   // Top materials by weight for stat card pills
   const topMaterials = useMemo(() => {
     if (!stats) return [];
@@ -1769,6 +1780,14 @@ function InventoryPage({ spoolmanMode = false, spoolmanModeReady = true }: { spo
                 </span>
               ))}
             </div>
+            <button
+              type="button"
+              onClick={() => setShowStockByColor((v) => !v)}
+              aria-expanded={showStockByColor}
+              className="text-xs text-bambu-green hover:underline mt-2"
+            >
+              {t('inventory.stockByColor.open')}
+            </button>
           </div>
 
           {/* In Printer */}
@@ -1843,6 +1862,11 @@ function InventoryPage({ spoolmanMode = false, spoolmanModeReady = true }: { spo
             </div>
           </div>
         </div>
+      )}
+
+      {/* Stock per material, subtype and colour (#3284) */}
+      {stats && !isLoading && showStockByColor && (
+        <StockByColorPanel rows={colorStock} onClose={() => setShowStockByColor(false)} />
       )}
 
       {/* Toolbar: Search + View toggle */}
