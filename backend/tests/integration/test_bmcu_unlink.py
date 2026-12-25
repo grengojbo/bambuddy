@@ -225,6 +225,160 @@ class TestBmcuDefaultSlot:
         apply.assert_not_awaited()
 
 
+@pytest.fixture(autouse=True)
+def _reset_replays():
+    from backend.app.services import bmcu_replay
+
+    bmcu_replay.reset()
+    yield
+    bmcu_replay.reset()
+
+
+class TestBmcuReplayRetry:
+    """A setting sent as a spool goes in can be lost, and is sent again.
+
+    Production: a red spool was assigned to an empty slot and then inserted.
+    The BMCU came back with its memory of the pink spool that was there before,
+    the setting went out 0.3 s later and never took effect. Both spools share
+    one preset, so the AMS hash (type, tag, remain, filament id) never changed
+    again and the slot stayed pink.
+    """
+
+    OLD = "DFB1C0FF"
+    NEW = "C12E1FFF"
+
+    async def _pending(self, db_session, printer, spool):
+        from backend.app.models.slot_preset import SlotPresetMapping
+        from backend.app.models.spool_assignment import SpoolAssignment
+
+        assignment_id = await _OccupiedSlot._assignment(db_session, printer, spool)
+        row = await db_session.get(SpoolAssignment, assignment_id)
+        row.fingerprint_color = row.fingerprint_type = ""
+        # What apply_spool_to_slot_via_mqtt records about the setting it sent.
+        db_session.add(
+            SlotPresetMapping(
+                printer_id=printer.id,
+                ams_id=1,
+                tray_id=1,
+                preset_id="PFUS1",
+                preset_name="Matte",
+                tray_info_idx="P96ce42b",
+            )
+        )
+        await db_session.commit()
+        return assignment_id
+
+    @staticmethod
+    def _unit(color, idx="P96ce42b", **unit_fields):
+        tray = {"id": 1, "exists": True, "tray_type": "PLA", "tray_color": color, "tray_info_idx": idx, "state": 3}
+        return [{"id": 1, **unit_fields, "tray": [tray]}]
+
+    @staticmethod
+    async def _fingerprint(db_session, assignment_id):
+        from backend.app.models.spool_assignment import SpoolAssignment
+
+        db_session.expunge_all()
+        row = await db_session.get(SpoolAssignment, assignment_id)
+        return row.fingerprint_color or "", row.fingerprint_type or ""
+
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        from backend.app.services import bmcu_replay
+
+        now = [1000.0]
+        monkeypatch.setattr(bmcu_replay, "_now", lambda: now[0])
+        return now
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_a_lost_setting_is_sent_again_until_the_slot_shows_it(
+        self, clock, async_client: AsyncClient, printer_factory, spool_factory, db_session: AsyncSession
+    ):
+        from backend.app.services import bmcu_replay
+
+        printer = await printer_factory(name="A1 Mini")
+        spool = await spool_factory(material="PLA", rgba=self.NEW)
+        assignment_id = await self._pending(db_session, printer, spool)
+        run = TestBmcuDefaultSlot._run
+
+        (await run(printer.id, self._unit(self.OLD, **BMCU))).assert_awaited_once()
+        assert await self._fingerprint(db_session, assignment_id) == ("", "")
+        assert printer.id in bmcu_replay._tasks, "no AMS change will come, so a re-check has to be scheduled"
+
+        (await run(printer.id, self._unit(self.OLD, **BMCU))).assert_not_awaited()
+
+        clock[0] += bmcu_replay.RETRY_SECONDS
+        (await run(printer.id, self._unit(self.OLD, **BMCU))).assert_awaited_once()
+
+        clock[0] += bmcu_replay.RETRY_SECONDS
+        (await run(printer.id, self._unit(self.NEW, **BMCU))).assert_not_awaited()
+        assert await self._fingerprint(db_session, assignment_id) == (self.NEW, "PLA")
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_the_right_colour_under_another_filament_id_is_not_done(
+        self, clock, async_client: AsyncClient, printer_factory, spool_factory, db_session: AsyncSession
+    ):
+        from backend.app.services import bmcu_replay
+
+        printer = await printer_factory(name="A1 Mini")
+        spool = await spool_factory(material="PLA", rgba=self.NEW)
+        await self._pending(db_session, printer, spool)
+        unit = self._unit(self.NEW, idx="GFL99", **BMCU)
+
+        await TestBmcuDefaultSlot._run(printer.id, unit)
+        clock[0] += bmcu_replay.RETRY_SECONDS
+        (await TestBmcuDefaultSlot._run(printer.id, unit)).assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_it_gives_up_after_a_few_tries(
+        self, clock, async_client: AsyncClient, printer_factory, spool_factory, db_session: AsyncSession
+    ):
+        from backend.app.services import bmcu_replay
+
+        printer = await printer_factory(name="A1 Mini")
+        spool = await spool_factory(material="PLA", rgba=self.NEW)
+        assignment_id = await self._pending(db_session, printer, spool)
+
+        sends = 0
+        for _ in range(bmcu_replay.MAX_SENDS + 3):
+            apply = await TestBmcuDefaultSlot._run(printer.id, self._unit(self.OLD, **BMCU))
+            sends += apply.await_count
+            clock[0] += bmcu_replay.RETRY_SECONDS
+
+        assert sends == bmcu_replay.MAX_SENDS
+        assert await _survives(db_session, assignment_id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_a_bambu_ams_is_sent_it_once(
+        self, clock, async_client: AsyncClient, printer_factory, spool_factory, db_session: AsyncSession
+    ):
+        printer = await printer_factory(name="A1 Mini")
+        spool = await spool_factory(material="PLA", rgba=self.NEW)
+        assignment_id = await self._pending(db_session, printer, spool)
+
+        (await TestBmcuDefaultSlot._run(printer.id, self._unit(self.OLD, **BAMBU_AMS_LITE))).assert_awaited_once()
+        assert await self._fingerprint(db_session, assignment_id) == (self.OLD, "PLA")
+
+    @pytest.mark.asyncio
+    async def test_the_scheduled_recheck_runs_the_callback(self, monkeypatch):
+        import asyncio
+
+        from backend.app.services import bmcu_replay
+
+        seen = asyncio.Event()
+
+        async def recheck(printer_id):
+            seen.set()
+
+        monkeypatch.setattr(bmcu_replay, "RETRY_SECONDS", 0)
+        monkeypatch.setattr(bmcu_replay, "_recheck", recheck)
+        bmcu_replay.sent(1, (0, 1, 24))
+        await asyncio.wait_for(seen.wait(), 5)
+
+
 class TestAmsLiteVersionReport:
     def test_an_ams_lite_module_puts_its_version_on_the_unit(self):
         """The A1 Mini's get_version names the AMS Lite ``ams_f1/0``; this is the
