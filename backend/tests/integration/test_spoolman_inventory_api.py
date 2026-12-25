@@ -3030,6 +3030,20 @@ class TestPerSpoolCoreWeight:
 
     @pytest.mark.asyncio
     @pytest.mark.integration
+    async def test_a_tare_taken_from_a_full_spool_also_restores_the_full_weight(
+        self, async_client: AsyncClient, spoolman_settings, mock_spoolman_client
+    ):
+        response = await async_client.patch(
+            "/api/v1/spoolman/inventory/spools/42", json={"core_weight": 141, "weight_used": 0}
+        )
+
+        assert response.status_code == 200
+        sent = mock_spoolman_client.update_spool_full.call_args.kwargs
+        assert sent["spool_weight"] == 141
+        assert sent["remaining_weight"] == 1000
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
     async def test_an_edit_that_does_not_mention_the_tare_leaves_it_inheriting(
         self, async_client: AsyncClient, spoolman_settings, mock_spoolman_client
     ):

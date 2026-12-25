@@ -10,7 +10,14 @@ from .bambu_keys import TRAY_UUID_BLOCK
 logger = logging.getLogger(__name__)
 
 MISS_THRESHOLD = 3  # Consecutive misses before declaring tag removed
-ERROR_RECOVERY_THRESHOLD = 10  # Consecutive errors before attempting RF reset
+
+# A reader that stays broken (BUSY stuck HIGH, no power, an SPI fault) is still
+# polled, as it may come back. The first errors in a row are retried at the normal
+# rate, then the wait doubles from 1 s up to the maximum, and only the first error
+# and every Nth after it are logged (#4044).
+ERROR_FAST_RETRIES = 3
+ERROR_RETRY_MAX_S = 30.0
+ERROR_LOG_INTERVAL = 10
 
 
 class NFCState(Enum):
@@ -38,7 +45,8 @@ class NFCReader:
         self._current_sak: int | None = None
         self._miss_count = 0
         self._ok = False
-        self._error_count = 0
+        self._error_count = 0  # consecutive failed polls
+        self._retry_at = 0.0  # no poll before this time while errors keep coming
         self._poll_count = 0
         self._last_status_log = 0.0
 
@@ -62,16 +70,26 @@ class NFCReader:
         time.sleep(0.030)
         self._nfc.set_transceive_mode()
 
-    def _full_reset(self):
-        """Full hardware reset + RF init to recover from stuck state."""
-        try:
-            self._init_rf()
-            self._error_count = 0
-            logger.info("NFC reader recovered after full reset")
-            return True
-        except Exception as e:
-            logger.warning("NFC full reset failed: %s", e)
-            return False
+    def _poll_failed(self, error: Exception) -> tuple[str, dict | None]:
+        """Count a reader error, back off while they keep coming, and log one now and then."""
+        self._error_count += 1
+        self._ok = False
+
+        slow_retries = self._error_count - ERROR_FAST_RETRIES
+        if slow_retries > 0:
+            delay = min(2.0 ** min(slow_retries - 1, 10), ERROR_RETRY_MAX_S)
+            self._retry_at = time.monotonic() + delay
+
+        if self._error_count == 1:
+            logger.warning("NFC poll error: %s", error)
+        elif self._error_count % ERROR_LOG_INTERVAL == 0:
+            logger.warning("NFC reader still failing after %d tries: %s", self._error_count, error)
+        return "none", None
+
+    @property
+    def available(self) -> bool:
+        """Whether there is a reader to poll, also while `ok` is False after an error."""
+        return self._nfc is not None
 
     @property
     def reader_type(self) -> str:
@@ -217,10 +235,12 @@ class NFCReader:
 
         event_type: "none", "tag_detected", "tag_removed"
         """
+        now = time.monotonic()
+        if now < self._retry_at:
+            return "none", None
         self._poll_count += 1
 
         # Periodic status log (every 60s)
-        now = time.monotonic()
         if now - self._last_status_log >= 60.0:
             logger.info(
                 "NFC status: state=%s, polls=%d, errors=%d, ok=%s",
@@ -231,24 +251,27 @@ class NFCReader:
             )
             self._last_status_log = now
 
-        if self._state == NFCState.IDLE:
+        # The MFRC522 has no such quirk as below and opts out via the flag, which gets
+        # its poll rate back up to the configured interval. After an error it is reset too.
+        needs_reset = getattr(self._nfc, "needs_reset_before_poll", True)
+        if self._error_count > 0 or (needs_reset and (self._state == NFCState.IDLE or self._miss_count > 0)):
             # Full hardware reset before every idle poll. Each activate_type_a()
             # call that returns None corrupts the PN5180 state — subsequent calls
             # silently fail even when a tag is present. Only a full RST pin toggle
-            # recovers the reader. ~240ms overhead per poll, giving ~1.8 Hz poll
-            # rate which is fine for a spool tag reader.
-            #
-            # The MFRC522 has no such quirk and opts out via the flag, which
-            # gets its poll rate back up to the configured interval.
-            if getattr(self._nfc, "needs_reset_before_poll", True):
-                try:
-                    self._init_rf()
-                except Exception as e:
-                    logger.warning("NFC pre-poll reset failed: %s", e)
-            elif hasattr(self._nfc, "ensure_configured"):
-                # No reset before each poll, so a chip that reset itself (a
-                # brownout, a glitch on RST) has to be caught here, or it polls
-                # with its antenna off forever and never sees a tag again.
+            # recovers the reader. With a tag present the same goes after a miss
+            # or an error: with only the light RF cycle the remaining tries would
+            # miss as well, and a tag still lying there would be reported as
+            # removed (#4044).
+            try:
+                self._init_rf()
+            except Exception as e:
+                # Without the reset there is nothing to ask for a tag
+                return self._poll_failed(e)
+        elif self._state == NFCState.IDLE:
+            # No reset before each poll, so a chip that reset itself (a brownout, a
+            # glitch on RST) has to be caught here, or it polls with its antenna off
+            # forever and never sees a tag again.
+            if hasattr(self._nfc, "ensure_configured"):
                 try:
                     if self._nfc.ensure_configured():
                         logger.warning(
@@ -271,30 +294,13 @@ class NFCReader:
         try:
             result = self._nfc.activate_type_a()
         except Exception as e:
-            self._error_count += 1
-            self._ok = False
-
-            if self._error_count == 1:
-                logger.warning("NFC poll error: %s", e)
-            elif self._error_count == ERROR_RECOVERY_THRESHOLD:
-                logger.warning(
-                    "NFC reader stuck (%d consecutive errors), attempting recovery...",
-                    self._error_count,
-                )
-                if self._full_reset():
-                    return "none", None
-                # Reset failed — will keep trying on next threshold
-                self._error_count = 0
-            elif self._error_count % ERROR_RECOVERY_THRESHOLD == 0:
-                logger.warning("NFC recovery attempt #%d", self._error_count // ERROR_RECOVERY_THRESHOLD)
-                self._full_reset()
-
-            return "none", None
+            return self._poll_failed(e)
 
         # Successful poll — clear error streak
         if self._error_count > 0:
             logger.info("NFC reader recovered after %d errors", self._error_count)
         self._error_count = 0
+        self._retry_at = 0.0
         self._ok = True
 
         if result is not None:

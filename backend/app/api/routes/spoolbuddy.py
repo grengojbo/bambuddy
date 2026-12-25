@@ -756,6 +756,9 @@ async def nfc_tag_scanned(
                             "label_weight": mapped["label_weight"],
                             "core_weight": mapped["core_weight"],
                             "weight_used": mapped["weight_used"],
+                            # Null on a spool never printed from. The used weight
+                            # does not tell: weighing changes it too.
+                            "last_used": mapped["last_used"],
                         },
                     }
                 )
@@ -834,6 +837,7 @@ async def nfc_tag_scanned(
                         "label_weight": spool.label_weight,
                         "core_weight": spool.core_weight,
                         "weight_used": spool.weight_used,
+                        "last_used": spool.last_used.isoformat() if spool.last_used else None,
                     },
                 }
             )

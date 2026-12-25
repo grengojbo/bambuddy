@@ -82,7 +82,7 @@ describe('sign-in returns to the page that required it', () => {
 
     await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('/login'));
     await user.type(await screen.findByLabelText(/Username/i), 'kiosk');
-    await user.type(screen.getByLabelText(/Password/i), 'secret');
+    await user.type(screen.getByLabelText(/Password/i, { selector: 'input' }), 'secret');
     await user.click(screen.getByRole('button', { name: /Sign in/i }));
 
     await waitFor(() => expect(screen.getByText('spoolbuddy')).toBeInTheDocument());
@@ -96,7 +96,7 @@ describe('sign-in returns to the page that required it', () => {
     renderAt('/login');
 
     await user.type(await screen.findByLabelText(/Username/i), 'kiosk');
-    await user.type(screen.getByLabelText(/Password/i), 'secret');
+    await user.type(screen.getByLabelText(/Password/i, { selector: 'input' }), 'secret');
     await user.click(screen.getByRole('button', { name: /Sign in/i }));
 
     await waitFor(() => expect(screen.getByText('home')).toBeInTheDocument());

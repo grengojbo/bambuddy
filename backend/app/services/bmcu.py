@@ -50,6 +50,35 @@ def bmcu_tray_blank(tray_color: str, tray_type: str) -> bool:
     return not (tray_type or "").strip() and not (tray_color or "").strip().strip("0")
 
 
+# What a BMCU reports for slots 1-4 once it has lost its slot memory: PETG in a
+# fixed colour per slot (``data_save.filament[0][n]`` in BMCU370's BambuBus.cpp).
+_DEFAULT_SLOT_COLORS = ("FF0000FF", "00FF00FF", "0000FFFF", "888888FF")
+
+
+def bmcu_tray_default(tray_id: int, tray_color: str, tray_type: str) -> bool:
+    """A tray report that is the BMCU's built-in default for that slot."""
+    return (
+        0 <= tray_id < len(_DEFAULT_SLOT_COLORS)
+        and (tray_type or "").strip().upper() == "PETG"
+        and (tray_color or "").strip().upper() == _DEFAULT_SLOT_COLORS[tray_id]
+    )
+
+
+def bmcu_tray_shows(tray: dict, spool_rgba: str | None, sent_idx: str | None) -> bool:
+    """Does the tray report the setting a spool was sent with?
+
+    By colour and filament id: two spools can share either. ``sent_idx`` is
+    None when the id that was sent isn't known, which leaves the colour.
+    """
+    from backend.app.utils.color_utils import colors_similar
+
+    if not (tray.get("tray_type") or "").strip():
+        return False
+    if sent_idx and str(tray.get("tray_info_idx") or "").upper() != sent_idx.upper():
+        return False
+    return colors_similar(tray.get("tray_color") or "", spool_rgba or "FFFFFFFF")
+
+
 def ams_versions_from_modules(modules: Iterable[Any] | None) -> list[str]:
     """The ``sw_ver`` of every AMS module in a ``get_version`` module list."""
     if not isinstance(modules, list):

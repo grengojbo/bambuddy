@@ -18,6 +18,8 @@ export interface MatchedSpool {
   label_weight: number;
   core_weight: number;
   weight_used: number;
+  // Last print from the spool, null for never. Absent from an older backend.
+  last_used?: string | null;
 }
 
 // What an unknown tag says about the roll, decoded by the backend: a Bambu
@@ -188,6 +190,7 @@ export function useSpoolBuddyState(deviceId?: string | null) {
           label_weight: spool.label_weight ?? 0,
           core_weight: spool.core_weight ?? 0,
           weight_used: spool.weight_used ?? 0,
+          last_used: spool.last_used,
         },
         deviceId: detail.device_id ?? '',
       });
