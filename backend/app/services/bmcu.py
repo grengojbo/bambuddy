@@ -64,6 +64,21 @@ def bmcu_tray_default(tray_id: int, tray_color: str, tray_type: str) -> bool:
     )
 
 
+def bmcu_tray_shows(tray: dict, spool_rgba: str | None, sent_idx: str | None) -> bool:
+    """Does the tray report the setting a spool was sent with?
+
+    By colour and filament id: two spools can share either. ``sent_idx`` is
+    None when the id that was sent isn't known, which leaves the colour.
+    """
+    from backend.app.utils.color_utils import colors_similar
+
+    if not (tray.get("tray_type") or "").strip():
+        return False
+    if sent_idx and str(tray.get("tray_info_idx") or "").upper() != sent_idx.upper():
+        return False
+    return colors_similar(tray.get("tray_color") or "", spool_rgba or "FFFFFFFF")
+
+
 def ams_versions_from_modules(modules: Iterable[Any] | None) -> list[str]:
     """The ``sw_ver`` of every AMS module in a ``get_version`` module list."""
     if not isinstance(modules, list):

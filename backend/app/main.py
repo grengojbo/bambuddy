@@ -110,7 +110,7 @@ from backend.app.core.static_assets import AssetStaticFiles
 from backend.app.core.tasks import spawn_background_task
 from backend.app.core.websocket import ws_manager
 from backend.app.mcp_server import install_mcp_endpoint
-from backend.app.services import kprofile_drift, pause_eta, print_dispatch_context, slot_unlink_grace
+from backend.app.services import bmcu_replay, kprofile_drift, pause_eta, print_dispatch_context, slot_unlink_grace
 from backend.app.services.ams_assignment_lock import get_ams_assignment_lock
 from backend.app.services.archive import ArchiveService, peek_plate_index_in_3mf, swap_plate_suffix
 from backend.app.services.archive_cost_estimate import (
@@ -2942,10 +2942,11 @@ async def _unlink_stale_assignments(printer_id: int, ams_data: list, printing_no
             from sqlalchemy.orm import selectinload
 
             from backend.app.api.routes.inventory import _find_tray_in_ams_data
+            from backend.app.models.slot_preset import SlotPresetMapping
             from backend.app.models.spool import Spool as _Spool
             from backend.app.models.spool_assignment import SpoolAssignment as SA
             from backend.app.services.ams_slot_presence import spool_present
-            from backend.app.services.bmcu import ams_unit_is_bmcu, bmcu_tray_blank, bmcu_tray_default
+            from backend.app.services.bmcu import ams_unit_is_bmcu, bmcu_tray_blank, bmcu_tray_default, bmcu_tray_shows
             from backend.app.services.inventory_mode import spoolman_owns_assignments
 
             # Built-in assignments only. Since #2812 they survive a switch to
@@ -3135,6 +3136,32 @@ async def _unlink_stale_assignments(printer_id: int, ams_data: list, printing_no
                             assignment.tray_id,
                         )
                         continue
+                    # Fork: a BMCU can lose the setting sent as a spool goes in,
+                    # so it counts only once the slot shows it; see
+                    # services/bmcu_replay.py.
+                    replay_key = (assignment.ams_id, assignment.tray_id, assignment.spool_id)
+                    on_bmcu = ams_unit_is_bmcu(ams_data, assignment.ams_id)
+                    if (
+                        on_bmcu
+                        and not fp_type.strip()
+                        and loaded
+                        and assignment.spool
+                        and bmcu_replay.in_progress(printer_id, replay_key)
+                    ):
+                        sent_idx = await db.scalar(
+                            select(SlotPresetMapping.tray_info_idx).where(
+                                SlotPresetMapping.printer_id == printer_id,
+                                SlotPresetMapping.ams_id == assignment.ams_id,
+                                SlotPresetMapping.tray_id == assignment.tray_id,
+                            )
+                        )
+                        if bmcu_tray_shows(current_tray, assignment.spool.rgba, sent_idx):
+                            bmcu_replay.done(printer_id, replay_key)
+                            assignment.fingerprint_color = cur_color
+                            assignment.fingerprint_type = cur_type
+                            continue
+                        if bmcu_replay.waiting(printer_id, replay_key):
+                            continue
                     if not fp_type.strip() and loaded and assignment.spool:
                         # The fingerprint ends this replay. Not recorded when nothing
                         # could be sent (no MQTT client, or a printer not connected),
@@ -3195,8 +3222,12 @@ async def _unlink_stale_assignments(printer_id: int, ams_data: list, printing_no
                                     assignment.ams_id,
                                     assignment.tray_id,
                                 )
-                            assignment.fingerprint_color = cur_color
-                            assignment.fingerprint_type = cur_type
+                            if configured and on_bmcu and bmcu_replay.sent(printer_id, replay_key):
+                                assignment.fingerprint_color = None
+                                assignment.fingerprint_type = None
+                            else:
+                                assignment.fingerprint_color = cur_color
+                                assignment.fingerprint_type = cur_type
                         continue
 
                     if not _colors_similar(cur_color, fp_color) or cur_type.upper() != fp_type.upper():
@@ -3614,6 +3645,7 @@ async def _recheck_held_unlinks(printer_id: int) -> None:
 
 
 slot_unlink_grace.set_recheck(_recheck_held_unlinks)
+bmcu_replay.set_recheck(_recheck_held_unlinks)
 
 
 async def on_ams_change(printer_id: int, ams_data: list):
@@ -13503,6 +13535,7 @@ async def lifespan(app: FastAPI):
     await timelapse_jobs.cancel_all()
     printer_manager.disconnect_all()
     slot_unlink_grace.reset()
+    bmcu_replay.reset()
     await close_spoolman_client()
 
     # Stop all virtual printer services
