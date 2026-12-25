@@ -11,6 +11,8 @@ export const FULL_SPOOL_TOLERANCE = 0.15;
 interface TareInput {
   labelWeight: number | null | undefined;
   weightUsed: number | null | undefined;
+  /** Last print from the spool, null for never, undefined when not known. */
+  lastUsed?: string | null;
   /** The empty-spool weight in effect now. */
   coreWeight: number;
   /** Whole grams on the scale. */
@@ -19,12 +21,22 @@ interface TareInput {
 
 /**
  * The empty-spool weight a full spool on the scale implies (gross - label), or
- * null when it should not be offered. On a spool with filament used the same
- * formula would book the missing filament to the empty spool.
+ * null when it should not be offered. On a spool that has been printed from the
+ * same formula would book the missing filament to the empty spool.
+ *
+ * The used weight alone does not tell: with a wrong empty weight, a weight sync
+ * books the shortfall of a new spool as used. It decides only when the last use
+ * is not known.
  */
-export function suggestedCoreWeight({ labelWeight, weightUsed, coreWeight, grossWeight }: TareInput): number | null {
+export function suggestedCoreWeight({
+  labelWeight,
+  weightUsed,
+  lastUsed,
+  coreWeight,
+  grossWeight,
+}: TareInput): number | null {
   if (grossWeight === null || !labelWeight || labelWeight <= 0) return null;
-  if ((weightUsed ?? 0) > 0) return null;
+  if (lastUsed || (lastUsed === undefined && (weightUsed ?? 0) > 0)) return null;
 
   const label = Math.round(labelWeight);
   const suggested = grossWeight - label;

@@ -12,8 +12,21 @@ describe('suggestedCoreWeight', () => {
     expect(suggestedCoreWeight({ ...full, coreWeight: 250, grossWeight: 1140 })).toBe(140);
   });
 
-  it('is not offered once filament has been used', () => {
-    expect(suggestedCoreWeight({ ...full, weightUsed: 0.5 })).toBeNull();
+  it('is offered on a new spool whose shortfall a weight sync booked as used', () => {
+    expect(
+      suggestedCoreWeight({ labelWeight: 1000, weightUsed: 11, lastUsed: null, coreWeight: 152, grossWeight: 1141 }),
+    ).toBe(141);
+  });
+
+  it('is not offered once the spool has been printed from', () => {
+    const lastUsed = '2026-01-01T00:00:00Z';
+    expect(suggestedCoreWeight({ ...full, weightUsed: 11, lastUsed })).toBeNull();
+    expect(suggestedCoreWeight({ ...full, weightUsed: 0, lastUsed })).toBeNull();
+  });
+
+  it('goes by the used weight when the last use is unknown', () => {
+    expect(suggestedCoreWeight({ ...full, weightUsed: 0, lastUsed: undefined })).toBe(266);
+    expect(suggestedCoreWeight({ ...full, weightUsed: 0.5, lastUsed: undefined })).toBeNull();
   });
 
   it('is not offered when the reading is too far from a full spool', () => {

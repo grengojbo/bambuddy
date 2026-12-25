@@ -22,6 +22,7 @@ export function SpoolTareAction({ spool, coreWeight, grossWeight }: SpoolTareAct
   const newCoreWeight = suggestedCoreWeight({
     labelWeight: spool.label_weight,
     weightUsed: spool.weight_used,
+    lastUsed: spool.last_used,
     coreWeight,
     grossWeight,
   });
@@ -37,6 +38,7 @@ export function SpoolTareAction({ spool, coreWeight, grossWeight }: SpoolTareAct
       newCoreWeight={newCoreWeight}
       grossWeight={grossWeight}
       labelWeight={Math.round(spool.label_weight)}
+      weightUsed={spool.weight_used}
     />
   );
 }
@@ -47,9 +49,10 @@ interface TareDialogProps {
   newCoreWeight: number;
   grossWeight: number;
   labelWeight: number;
+  weightUsed: number;
 }
 
-function TareDialog({ spoolId, coreWeight, newCoreWeight, grossWeight, labelWeight }: TareDialogProps) {
+function TareDialog({ spoolId, coreWeight, newCoreWeight, grossWeight, labelWeight, weightUsed }: TareDialogProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
@@ -63,13 +66,16 @@ function TareDialog({ spoolId, coreWeight, newCoreWeight, grossWeight, labelWeig
 
   const mutation = useMutation({
     mutationFn: async (weight: number) => {
+      // Nothing was printed from it, so what a weight sync booked as used was
+      // the wrong empty weight, and goes with it.
+      const used = weightUsed > 0 ? { weight_used: 0 } : {};
       if (spoolmanMode) {
         // Lands on the spool's own spool_weight, not on the filament's.
-        await api.updateSpoolmanInventorySpool(spoolId, { core_weight: weight });
+        await api.updateSpoolmanInventorySpool(spoolId, { core_weight: weight, ...used });
       } else {
         // The weight no longer comes from a catalog entry, so the link to one
         // goes with it, as in the spool form.
-        await api.updateSpool(spoolId, { core_weight: weight, core_weight_catalog_id: null });
+        await api.updateSpool(spoolId, { core_weight: weight, core_weight_catalog_id: null, ...used });
       }
     },
     onSuccess: async () => {
@@ -122,6 +128,14 @@ function TareDialog({ spoolId, coreWeight, newCoreWeight, grossWeight, labelWeig
             <p className="text-sm text-zinc-400 mb-1 text-center font-mono">
               {grossWeight}g − {labelWeight}g = {newCoreWeight}g
             </p>
+            {weightUsed > 0 && (
+              <p className="text-sm text-zinc-400 mb-1 text-center">
+                {t('spoolbuddy.spool.remaining', 'Remaining')}:{' '}
+                <span className="font-mono">
+                  {Math.max(0, Math.round(labelWeight - weightUsed))}g → {labelWeight}g
+                </span>
+              </p>
+            )}
             <p className="text-sm text-zinc-400 mb-5">{t('spoolbuddy.tare.hint')}</p>
 
             {mutation.isError && (

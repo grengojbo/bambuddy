@@ -1221,6 +1221,38 @@ describe('SpoolBuddyDashboard', () => {
       category: null, low_stock_threshold_pct: null, k_profiles: [], storage_location: null,
     };
 
+    it.each([
+      ['offers', null],
+      ['does not offer', '2026-01-01T00:00:00Z'],
+    ])('%s the empty weight from the scale by when the spool was last used', async (_, lastUsed) => {
+      const { api } = await import('../../api/client');
+      vi.mocked(api.getSpoolmanSettings).mockResolvedValue({
+        spoolman_enabled: 'true', spoolman_url: 'http://localhost:7912',
+      } as never);
+      vi.mocked(api.getSpoolmanInventorySpools).mockResolvedValue([
+        { ...SPOOLMAN_SPOOL, core_weight: 152, weight_used: 11, last_used: lastUsed },
+      ] as never);
+
+      renderPage({
+        deviceOnline: true,
+        weight: 1141,
+        weightStable: true,
+        matchedSpool: {
+          id: 42, tag_uid: 'AABB11223344', material: 'PLA', subtype: null,
+          color_name: 'Red', rgba: 'FF0000FF', brand: 'Bambu',
+          label_weight: 1000, core_weight: 152, weight_used: 11, last_used: lastUsed,
+        },
+      });
+
+      await screen.findByText('Assign to AMS');
+      const action = 'spoolbuddy.tare.action'; // t() is mocked to show the key
+      if (lastUsed === null) {
+        expect(await screen.findByRole('button', { name: action })).toBeInTheDocument();
+      } else {
+        expect(screen.queryByRole('button', { name: action })).not.toBeInTheDocument();
+      }
+    });
+
     it('disables "Assign to AMS" button when spool is already assigned', async () => {
       const { api } = await import('../../api/client');
       vi.mocked(api.getSpoolmanSettings).mockResolvedValue({
