@@ -391,7 +391,7 @@ export function SpoolBuddyDashboard() {
           showToast(t('spoolman.linkFailed'), 'error');
           return;
         }
-        const { id, material, subtype, color_name, color_name_is_synthesized, rgba, brand, label_weight, core_weight, weight_used } =
+        const { id, material, subtype, color_name, color_name_is_synthesized, rgba, brand, label_weight, core_weight, weight_used, last_used } =
           updated;
         // color_name_is_synthesized travels with color_name or the card
         // shows "Silk+" where the catalog knows the colour (#3090).
@@ -406,6 +406,7 @@ export function SpoolBuddyDashboard() {
           label_weight,
           core_weight,
           weight_used,
+          last_used,
         });
         showToast(t('spoolman.linkSuccess'), 'success');
       } else {
@@ -680,6 +681,7 @@ export function SpoolBuddyDashboard() {
                       label_weight: s.label_weight,
                       core_weight: s.core_weight,
                       weight_used: s.weight_used,
+                      last_used: s.last_used,
                     };
                   })()}
                   scaleWeight={liveWeight ?? displayedWeight}

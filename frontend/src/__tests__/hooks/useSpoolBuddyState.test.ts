@@ -93,6 +93,22 @@ describe('useSpoolBuddyState', () => {
     expect(result.current.unknownTagUid).toBeNull();
   });
 
+  it('TAG_MATCHED tells a never used spool from one an older backend says nothing about', () => {
+    const { result } = renderHook(() => useSpoolBuddyState());
+    const spool = { id: 24, material: 'PLA', label_weight: 1000, core_weight: 152, weight_used: 11 };
+    const match = (extra: object) =>
+      act(() => {
+        dispatchCustomEvent('spoolbuddy-tag-matched', { tag_uid: 'AA', spool: { ...spool, ...extra } });
+      });
+
+    match({ last_used: null });
+    expect(result.current.matchedSpool!.last_used).toBeNull();
+    match({ last_used: '2026-01-01T00:00:00' });
+    expect(result.current.matchedSpool!.last_used).toBe('2026-01-01T00:00:00');
+    match({});
+    expect(result.current.matchedSpool!.last_used).toBeUndefined();
+  });
+
   it('TAG_MATCHED keeps the extra colours and effect the disc is painted with (#3033)', () => {
     const { result } = renderHook(() => useSpoolBuddyState());
     const spool = { id: 23, material: 'PLA', rgba: '044482FF', label_weight: 1000, core_weight: 250, weight_used: 0 };

@@ -30,7 +30,11 @@ const newSpool: MatchedSpool = {
   label_weight: 1000,
   core_weight: 230,
   weight_used: 0,
+  last_used: null,
 };
+
+// Weighed with a wrong empty weight: the sync booked the 11 g shortfall as used.
+const weighedSpool: MatchedSpool = { ...newSpool, core_weight: 152, weight_used: 11 };
 
 const ACTION = /Set empty spool weight from scale/;
 
@@ -96,8 +100,33 @@ describe('SpoolTareAction on the spool card', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
-  it('is not offered on a spool with filament used', async () => {
-    render(<SpoolInfoCard spool={{ ...newSpool, weight_used: 40 }} scaleWeight={1266} />);
+  it('takes back the used weight that a sync booked on a new spool', async () => {
+    render(<SpoolInfoCard spool={weighedSpool} scaleWeight={1141} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: ACTION }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('1141g − 1000g = 141g');
+    expect(screen.getByRole('dialog')).toHaveTextContent('Remaining: 989g → 1000g');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(updateSpool).toHaveBeenCalledWith(7, { core_weight: 141, core_weight_catalog_id: null, weight_used: 0 }),
+    );
+  });
+
+  it('takes back the used weight in Spoolman mode too', async () => {
+    getSpoolmanSettings.mockResolvedValue({ spoolman_enabled: 'true', spoolman_url: 'http://spoolman.test' });
+    render(<SpoolInfoCard spool={weighedSpool} scaleWeight={1141} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: ACTION }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(updateSpoolmanInventorySpool).toHaveBeenCalledWith(7, { core_weight: 141, weight_used: 0 }),
+    );
+  });
+
+  it('is not offered on a spool that has been printed from', async () => {
+    render(
+      <SpoolInfoCard spool={{ ...newSpool, weight_used: 40, last_used: '2026-01-01T00:00:00Z' }} scaleWeight={1266} />,
+    );
 
     expect(await screen.findByText('1036g')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: ACTION })).not.toBeInTheDocument();
