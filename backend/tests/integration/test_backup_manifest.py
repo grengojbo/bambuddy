@@ -148,6 +148,23 @@ async def test_overlay_logo_survives_backup_and_restore(async_client, restore_en
 @pytest.mark.sqlite_only
 @pytest.mark.asyncio
 @pytest.mark.integration
+async def test_calibration_photos_survive_backup_and_restore(async_client, restore_env):
+    from backend.app.api.routes.settings import create_backup_zip
+
+    photo = restore_env / "calibrations" / "1.jpg"
+    photo.parent.mkdir()
+    photo.write_bytes(b"test photo")
+
+    zip_path, *_ = await create_backup_zip(output_path=restore_env)
+    photo.unlink()
+
+    await _restore_zip(async_client, zip_path.read_bytes())
+    assert photo.read_bytes() == b"test photo"
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.asyncio
+@pytest.mark.integration
 @pytest.mark.parametrize("legacy", [False, True], ids=["captured", "legacy"])
 async def test_restore_of_empty_data_directories(async_client, restore_env, legacy):
     names = ["archive", "virtual_printer", "plate_calibration", "icons", "projects", "overlay-branding"]

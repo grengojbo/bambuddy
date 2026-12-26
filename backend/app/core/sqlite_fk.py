@@ -62,6 +62,7 @@ APPLIED: frozenset[tuple[str, str]] = frozenset(
         # library_files. print_queue.library_file_id is CASCADE in the model, but
         # library deletes run release_queue_references first, which keeps the rows
         # (finished plates count towards a batch); the rule then finds nothing.
+        ("filament_calibrations", "library_file_id"),
         ("library_file_tags", "file_id"),
         ("pipeline_runs", "sliced_library_file_id"),
         ("pipeline_runs", "source_library_file_id"),
@@ -75,7 +76,9 @@ APPLIED: frozenset[tuple[str, str]] = frozenset(
         # virtual_printers: an approved upload would go to the folder of the
         # next virtual printer given the id.
         ("pending_uploads", "virtual_printer_id"),
-        # print_queue
+        # print_queue. A calibration reads its status from its queue item; the
+        # next job given the id would answer for it.
+        ("filament_calibrations", "queue_item_id"),
         ("pipeline_jobs", "queue_entry_id"),
         ("print_log_entries", "queue_item_id"),
         ("print_queue_variants", "queue_item_id"),
@@ -98,6 +101,7 @@ APPLIED: frozenset[tuple[str, str]] = frozenset(
         # printing, charging its filament to the deleted printer's spools.
         ("active_print_sessions", "printer_id"),
         ("active_print_spoolman", "printer_id"),
+        ("filament_calibrations", "printer_id"),
         ("pipeline_jobs", "assigned_printer_id"),
         ("slicer_pipelines", "target_printer_id"),
         # A deleted printer's spools would stay "assigned" to it (SA-1).
@@ -143,6 +147,7 @@ APPLIED: frozenset[tuple[str, str]] = frozenset(
         ("cost_center_members", "user_id"),
         ("cost_centers", "owner_user_id"),
         ("file_variant_groups", "created_by_id"),
+        ("filament_calibrations", "created_by_id"),
         ("library_files", "created_by_id"),
         ("library_folders", "created_by_id"),
         ("long_lived_tokens", "user_id"),

@@ -8,6 +8,7 @@ from backend.app.models.auth_ephemeral import AuthEphemeralToken, AuthRateLimitE
 from backend.app.models.color_catalog import ColorCatalogEntry
 from backend.app.models.connected_app import ConnectedApp, ConnectedAppGrant
 from backend.app.models.filament import Filament
+from backend.app.models.filament_calibration import FilamentCalibration
 from backend.app.models.filament_profile_default import (
     FilamentProfileDefault,
     FilamentProfileDefaultKProfile,
@@ -66,6 +67,7 @@ __all__ = [
     "PrintArchive",
     "ArchiveAlias",
     "Filament",
+    "FilamentCalibration",
     "Settings",
     "SmartPlug",
     "SmartPlugEnergySnapshot",
