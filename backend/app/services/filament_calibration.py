@@ -499,9 +499,16 @@ def _as_dict(raw: str) -> dict:
 
 
 def _preset_name(filament_json: str) -> str | None:
-    """A filament preset's name without its "@printer" suffix."""
-    name = _as_dict(filament_json).get("name")
-    return name.split("@")[0].strip()[:255] or None if isinstance(name, str) else None
+    """A filament preset's name without its "@printer" suffix.
+
+    Bambu Cloud keeps ``name`` outside the settings, so there it comes from
+    ``filament_settings_id``, which the cloud sends in quotes.
+    """
+    preset = _as_dict(filament_json)
+    name = preset.get("name") or preset.get("filament_settings_id")
+    if isinstance(name, list):
+        name = name[0] if name else None
+    return name.strip('"').split("@")[0].strip()[:255] or None if isinstance(name, str) else None
 
 
 def _hex_colour(tray: dict) -> str:

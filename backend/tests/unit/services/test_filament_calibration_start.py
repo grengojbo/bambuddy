@@ -169,6 +169,33 @@ async def test_start_slices_saves_and_queues_with_flow_cali_off(env, printer_fac
     assert env.closed == 1
 
 
+@pytest.mark.parametrize(
+    "settings_id",
+    [
+        '"Boze PETG Basic @Bambu Lab P1S 0.4 nozzle"',  # Bambu Cloud quotes it
+        "Boze PETG Basic @Bambu Lab P1S 0.4 nozzle",
+        ["Boze PETG Basic @Bambu Lab P1S 0.4 nozzle"],
+    ],
+)
+async def test_start_names_a_preset_that_has_no_name_field(env, printer_factory, monkeypatch, settings_id):
+    """A Bambu Cloud preset keeps its name outside the settings the resolver returns."""
+    monkeypatch.setitem(PROFILES, "filament", {"type": "filament", "filament_settings_id": settings_id})
+
+    cal = await _start(env, await printer_factory(model="P1S"))
+
+    assert (await env.db.get(FilamentCalibration, cal.id)).filament_preset == "Boze PETG Basic"
+
+
+@pytest.mark.parametrize("settings_id", [None, "", '""', [], [None], 7])
+async def test_start_falls_back_when_the_preset_has_no_name_at_all(env, printer_factory, monkeypatch, settings_id):
+    monkeypatch.setitem(PROFILES, "filament", {"type": "filament", "filament_settings_id": settings_id})
+
+    cal = await _start(env, await printer_factory(model="P1S"))
+
+    expected = TRAY.get("tray_sub_brands") or TRAY["tray_type"]
+    assert (await env.db.get(FilamentCalibration, cal.id)).filament_preset == expected
+
+
 async def test_start_applies_pa_pattern_overrides(env, printer_factory):
     await _start(env, await printer_factory(model="P1S"), bed_type="Cool Plate")
 
